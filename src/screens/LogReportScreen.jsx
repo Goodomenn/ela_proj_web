@@ -154,9 +154,10 @@ export default function LogReportScreen({ onBack }) {
             </div>
           ) : (
             filteredEntries.map(entry => {
-              const isLate = !!entry.isLateSubmission;
+              const isLate = !!(entry.isLate || entry.isLateSubmission);
+              const delayReason = entry.delayReason || entry.lateReason;
               const items = entry.items || [];
-              const dateStr = entry.recordDate || entry.date || 'Unknown Date';
+              const dateStr = (entry.recordDate || entry.date || 'Unknown Date').split('T')[0];
               const isSelected = selectedEntry?.id === entry.id;
 
               return (
@@ -219,7 +220,7 @@ export default function LogReportScreen({ onBack }) {
                     {isLate && (
                       <div className="mt-3 p-2 rounded-lg bg-[#FF4D4D]/10 border border-[#FF4D4D]/30 flex items-center gap-2 text-xs text-[#FF4D4D]">
                         <AlertCircle size={14} className="shrink-0" />
-                        <span className="truncate">Late: {entry.lateReason || 'Submitted after deadline'}</span>
+                        <span className="truncate">Late: {delayReason || 'Submitted after deadline'}</span>
                       </div>
                     )}
                   </div>
@@ -231,15 +232,19 @@ export default function LogReportScreen({ onBack }) {
                         Detailed Sold Items ({items.length})
                       </span>
                       <div className="max-h-48 overflow-y-auto space-y-1 pr-1">
-                        {items.map((item, idx) => (
-                          <div key={idx} className="flex justify-between items-center p-2 rounded-lg bg-[#0D121D] border border-[#1E2635] text-xs">
-                            <span className="text-white font-medium truncate max-w-[180px]">{item.name || item.code}</span>
-                            <div className="flex items-center gap-3 shrink-0">
-                              <span className="text-[#8E99AE]">{item.quantity}x</span>
-                              <span className="text-[#00FF94] font-semibold">{formatETB(item.totalAmount)}</span>
+                        {items.map((item, idx) => {
+                          const qty = item.qty ?? item.quantity ?? 0;
+                          const total = item.totalAmount ?? (qty * (item.price ?? item.unitPrice ?? 0));
+                          return (
+                            <div key={idx} className="flex justify-between items-center p-2 rounded-lg bg-[#0D121D] border border-[#1E2635] text-xs">
+                              <span className="text-white font-medium truncate max-w-[180px]">{item.name || item.code}</span>
+                              <div className="flex items-center gap-3 shrink-0">
+                                <span className="text-[#8E99AE]">{qty}x</span>
+                                <span className="text-[#00FF94] font-semibold">{formatETB(total)}</span>
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}

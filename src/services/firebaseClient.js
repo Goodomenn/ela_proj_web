@@ -1465,6 +1465,87 @@ export async function clearAllSalesAndSummaryData() {
 }
 
 /**
+ * Generate POS Sales document ID matching Flutter SalesService.generateSalesId
+ */
+export function generateSalesId(dateInput, systemType, deviceName) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput || Date.now());
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const cleanDevice = (deviceName || 'Device').replace(/[^a-zA-Z0-9]/g, '_');
+  return `${systemType}_${y}${m}${day}_${cleanDevice}`;
+}
+
+/**
+ * Check Firestore for existing POS sales entry matching Flutter SalesService.findExistingEntry
+ */
+export async function findExistingSalesEntry(dateInput, systemType, deviceName) {
+  if (!db) return null;
+  const docId = generateSalesId(dateInput, systemType, deviceName);
+  try {
+    const snap = await getDoc(doc(db, 'sales_entries', docId));
+    if (snap.exists()) return { id: snap.id, ...snap.data() };
+  } catch (err) {
+    console.warn('[Find Existing Sales Error]:', err.message);
+  }
+  return null;
+}
+
+/**
+ * Dart String.hashCode equivalent for deterministic daily_summary doc IDs
+ */
+function simpleHashCode(str) {
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    hash = ((hash << 5) - hash) + str.charCodeAt(i);
+    hash |= 0;
+  }
+  return Math.abs(hash);
+}
+
+/**
+ * Save POS sales entry & batch-upload detailed items to `daily_summary` matching Flutter SalesService.saveEntry
+ */
+export async function saveSalesEntry(entry) {
+  if (!db) throw new Error('Firestore unavailable');
+  const docId = entry.id || generateSalesId(entry.recordDate, entry.systemType, entry.deviceName);
+  const payload = {
+    ...entry,
+    id: docId
+  };
+
+  await setDoc(doc(db, 'sales_entries', docId), payload);
+
+  const items = Array.isArray(entry.items) ? entry.items : [];
+  if (items.length > 0) {
+    const cleanDevice = (entry.deviceName || 'Device').replace(/[^a-zA-Z0-9]/g, '_');
+    for (let i = 0; i < items.length; i += 450) {
+      const chunk = items.slice(i, i + 450);
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        const itemDate = new Date(item.date || entry.recordDate || Date.now());
+        const y = itemDate.getFullYear();
+        const m = String(itemDate.getMonth() + 1).padStart(2, '0');
+        const day = String(itemDate.getDate()).padStart(2, '0');
+        const itemId = `${entry.systemType}_${cleanDevice}_${y}${m}${day}_${item.code || ''}_${simpleHashCode(item.name || '')}`;
+        batch.set(doc(db, 'daily_summary', itemId), {
+          category: item.category || 'General',
+          subCategory: item.subCategory || 'General',
+          code: item.code || '',
+          name: item.name || '',
+          qty: Number(item.qty ?? item.quantity ?? 0),
+          price: Number(item.price ?? item.unitPrice ?? 0),
+          date: item.date || itemDate.toISOString(),
+          systemType: entry.systemType,
+          deviceName: entry.deviceName
+        });
+      }
+      await batch.commit();
+    }
+  }
+}
+
+/**
  * Matches AnalyticsService selectedUserBanks filter logic (`USER::BANK` or `BANK`)
  */
 export function doesTxMatchSelectedUserBanks(tx, selectedKeys = []) {

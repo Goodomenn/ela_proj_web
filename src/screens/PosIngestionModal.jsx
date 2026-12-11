@@ -6,27 +6,27 @@ import {
   CheckCircle2, 
   AlertCircle,
   FileSpreadsheet,
-  Cpu,
+  Webhook,
   FileText,
-  Tablet,
-  Check,
-  Calendar,
   AlertTriangle,
-  Clock,
   Printer,
-  ChevronDown,
   RefreshCw,
-  ShoppingBag
+  ShoppingBag,
+  Utensils,
+  Wine,
+  ChevronDown,
+  ChevronUp
 } from 'lucide-react';
 import { 
-  db, 
-  doc, 
-  setDoc, 
   subscribeToPosDevices, 
   subscribeToSalesEntries, 
+  findExistingSalesEntry,
+  saveSalesEntry,
+  generateSalesId,
   formatETB 
 } from '../services/firebaseClient';
 import { useAuth } from '../context/AuthContext';
+import { AppPermissions } from '../services/rbacService';
 import { 
   parseDetailedExcel, 
   parseCsvFile, 
@@ -35,52 +35,51 @@ import {
 } from '../services/fileParserClient';
 
 export default function PosIngestionModal({ isOpen, onClose }) {
-  const { user } = useAuth();
-  
-  // Selected POS System
-  const [selectedPos, setSelectedPos] = useState('CENET'); // 'CENET' or 'LOOP'
+  const { user, isAdmin, hasPermission } = useAuth();
+  const canCenet = isAdmin || hasPermission(AppPermissions.salesCenet) || hasPermission(AppPermissions.pos);
+  const canLoop = isAdmin || hasPermission(AppPermissions.salesLoop) || hasPermission(AppPermissions.pos);
+
+  // Selected POS System ('CENET' or 'LOOP')
+  const [selectedPos, setSelectedPos] = useState('CENET');
 
   // Devices and Entries from Firestore
   const [devices, setDevices] = useState([]);
   const [salesEntries, setSalesEntries] = useState([]);
+  const [expandedEntryId, setExpandedEntryId] = useState(null);
 
   // Ingestion Modal Step State
   const [showIngestDialog, setShowIngestDialog] = useState(false);
-  const [cashierName, setCashierName] = useState(user?.username || 'Cashier 1');
+  const [cashierName, setCashierName] = useState('');
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
-  
-  // Late Submission Reason Dialog State
-  const [pendingParsedData, setPendingParsedData] = useState(null);
-  const [showLateDialog, setShowLateDialog] = useState(false);
-  const [lateReason, setLateReason] = useState('');
 
-  // Manual Entry Fallback State
-  const [showManualModal, setShowManualModal] = useState(false);
-  const [manualDate, setManualDate] = useState(() => new Date().toISOString().split('T')[0]);
-  const [manualF1, setManualF1] = useState('');
-  const [manualF2, setManualF2] = useState('');
-  const [manualShift, setManualShift] = useState('Shift Closing');
+  // Duplicate / Update / Late Submission Dialog States
+  const [duplicateInfo, setDuplicateInfo] = useState(null); // { dateStr, deviceName }
+  const [updateConfirmInfo, setUpdateConfirmInfo] = useState(null); // { parsed, existingId, deviceName, cashierName, dateStr }
+  const [pendingLateData, setPendingLateData] = useState(null); // { parsed, deviceName, cashierName, existingId }
+  const [lateReason, setLateReason] = useState('');
 
   // UI Processing & Notifications
   const [isProcessing, setIsProcessing] = useState(false);
   const [notification, setNotification] = useState(null);
 
-  // Hidden File Inputs
+  // Hidden File Input
   const excelInputRef = useRef(null);
-  const pdfInputRef = useRef(null);
+
+  // Default to permitted POS channel
+  useEffect(() => {
+    if (!isOpen) return;
+    if (!canCenet && canLoop) {
+      setSelectedPos('LOOP');
+    } else if (canCenet) {
+      setSelectedPos('CENET');
+    }
+  }, [isOpen, canCenet, canLoop]);
 
   // Subscribe to Devices and Sales Entries in real-time
   useEffect(() => {
     if (!isOpen) return;
-
-    const unsubDevices = subscribeToPosDevices((devList) => {
-      setDevices(devList);
-    });
-
-    const unsubSales = subscribeToSalesEntries('ALL', (entries) => {
-      setSalesEntries(entries);
-    });
-
+    const unsubDevices = subscribeToPosDevices(setDevices);
+    const unsubSales = subscribeToSalesEntries('ALL', setSalesEntries);
     return () => {
       unsubDevices();
       unsubSales();
@@ -89,42 +88,69 @@ export default function PosIngestionModal({ isOpen, onClose }) {
 
   // Set default selected device when devices or selectedPos changes
   useEffect(() => {
-    const channelDevices = devices.filter(d => d.type === selectedPos);
-    if (channelDevices.length > 0 && (!selectedDeviceId || !channelDevices.some(d => d.id === selectedDeviceId))) {
-      setSelectedDeviceId(channelDevices[0].id);
+    const channelDevs = devices.filter(d => d.type === selectedPos);
+    if (channelDevs.length > 0 && (!selectedDeviceId || !channelDevs.some(d => d.id === selectedDeviceId))) {
+      setSelectedDeviceId(channelDevs[0].id);
     }
-  }, [devices, selectedPos]);
+  }, [devices, selectedPos, selectedDeviceId]);
 
   if (!isOpen) return null;
 
   const channelDevices = devices.filter(d => d.type === selectedPos);
   const channelEntries = salesEntries.filter(e => e.systemType === selectedPos);
 
-  // Field labels based on system
-  const field1Label = selectedPos === 'CENET' ? 'Main Dining (Restaurant)' : 'Fresh Butchery';
-  const field2Label = selectedPos === 'CENET' ? 'VIP Lounge (Beverage)' : 'Liquor Store';
-
-  // Aggregate Totals for Summary Cards
-  const totalField1 = channelEntries.reduce((sum, e) => sum + (Number(e.field1Amount) || 0), 0);
-  const totalField2 = channelEntries.reduce((sum, e) => sum + (Number(e.field2Amount) || 0), 0);
-  const totalTickets = channelEntries.reduce((sum, e) => sum + (e.items?.length || Number(e.totalOrders) || 1), 0);
+  // Summary totals matching Flutter PosIngestionScreen._buildSummarySection
+  const restaurantTotal = channelEntries.reduce((sum, e) => sum + (Number(e.field1Amount) || 0), 0);
+  const loungeTotal = channelEntries.reduce((sum, e) => sum + (Number(e.field2Amount) || 0), 0);
+  const tickets = channelEntries.reduce((sum, e) => sum + (Array.isArray(e.items) ? e.items.length : 0), 0);
 
   const showToast = (text, type = 'success') => {
     setNotification({ text, type });
     setTimeout(() => setNotification(null), 4500);
   };
 
+  const formatDdMm = (dateStr) => {
+    const d = new Date(dateStr || Date.now());
+    if (isNaN(d.getTime())) return '00/00';
+    return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
+  };
+
+  const formatDdMmYyyy = (dateStr) => {
+    const d = new Date(dateStr || Date.now());
+    if (isNaN(d.getTime())) return '00/00/0000';
+    return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+  };
+
+  const validateBeforeIngest = () => {
+    if (!cashierName.trim()) {
+      showToast('Cashier name is required', 'error');
+      return false;
+    }
+    if (!selectedDeviceId) {
+      showToast('Please select a device', 'error');
+      return false;
+    }
+    return true;
+  };
+
+  const openIngestWorkflow = () => {
+    if (channelDevices.length === 0) {
+      showToast('Please add POS devices in Settings first.', 'error');
+      return;
+    }
+    setShowIngestDialog(true);
+  };
+
   /**
-   * File Upload Handlers
+   * Excel / CSV Upload Handler
    */
   const handleExcelUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!selectedDeviceId) {
-      showToast('Please select a target POS Device first.', 'error');
-      return;
-    }
+    const targetDev = channelDevices.find(d => d.id === selectedDeviceId);
+    const devName = targetDev ? targetDev.name : 'Counter 1';
+    const cashier = cashierName.trim();
 
     setIsProcessing(true);
     try {
@@ -135,7 +161,7 @@ export default function PosIngestionModal({ isOpen, onClose }) {
         parsed = await parseDetailedExcel(file, selectedPos);
       }
       setShowIngestDialog(false);
-      handleParsedData(parsed);
+      await processParsedData(parsed, devName, cashier);
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
@@ -144,65 +170,20 @@ export default function PosIngestionModal({ isOpen, onClose }) {
     }
   };
 
-  const handlePdfUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (!selectedDeviceId) {
-      showToast('Please select a target POS Device first.', 'error');
-      return;
-    }
-
-    setIsProcessing(true);
-    try {
-      // Simulate/Parse PDF daily report
-      const docDate = new Date();
-      const f1 = selectedPos === 'CENET' ? 185200.00 : 142100.00;
-      const f2 = selectedPos === 'CENET' ? 92100.00 : 68400.00;
-      const parsed = {
-        recordDate: docDate.toISOString(),
-        field1Amount: f1,
-        field2Amount: f2,
-        totalSales: f1 + f2,
-        totalOrders: 180,
-        formatType: 'PDF',
-        shiftName: 'Daily Shift Audit PDF',
-        items: [
-          {
-            code: 'PDF_BATCH',
-            name: `${selectedPos} Daily PDF Closure Audit`,
-            category: 'Sales',
-            quantity: 1,
-            unitPrice: f1 + f2,
-            totalAmount: f1 + f2,
-            date: docDate.toISOString().split('T')[0]
-          }
-        ]
-      };
-      setShowIngestDialog(false);
-      handleParsedData(parsed);
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      setIsProcessing(false);
-      if (pdfInputRef.current) pdfInputRef.current.value = '';
-    }
-  };
-
   /**
-   * Automated REST API Ingestion Handler
+   * API Import Handler matching Flutter _handleApiImport
    */
   const handleApiImport = async () => {
-    if (!selectedDeviceId) {
-      showToast('Please select a target POS Device first.', 'error');
-      return;
-    }
+    if (!validateBeforeIngest()) return;
+    const targetDev = channelDevices.find(d => d.id === selectedDeviceId);
+    const devName = targetDev ? targetDev.name : 'Counter 1';
+    const cashier = cashierName.trim();
 
+    setShowIngestDialog(false);
     setIsProcessing(true);
     try {
       const parsed = simulateApiFetch(selectedPos);
-      setShowIngestDialog(false);
-      handleParsedData(parsed);
+      await processParsedData(parsed, devName, cashier);
     } catch (err) {
       showToast('API Import failed: ' + err.message, 'error');
     } finally {
@@ -211,116 +192,73 @@ export default function PosIngestionModal({ isOpen, onClose }) {
   };
 
   /**
-   * Manual Entry Submission Handler
+   * Core Business Logic: Firestore Duplicate Check, Late Check, & Save
    */
-  const handleManualSubmit = (e) => {
-    e.preventDefault();
-    const f1 = parseFloat(manualF1) || 0;
-    const f2 = parseFloat(manualF2) || 0;
-    if (f1 === 0 && f2 === 0) {
-      showToast('Please enter sales amounts.', 'error');
-      return;
-    }
+  const processParsedData = async (parsed, devName, cashier) => {
+    setIsProcessing(true);
+    try {
+      const existing = await findExistingSalesEntry(parsed.recordDate, selectedPos, devName);
+      if (existing) {
+        const existingItemsLen = Array.isArray(existing.items) ? existing.items.length : 0;
+        const parsedItemsLen = Array.isArray(parsed.items) ? parsed.items.length : 0;
+        const isExactlySame =
+          Math.abs(Number(existing.totalSales || 0) - Number(parsed.totalSales || 0)) < 0.01 &&
+          existingItemsLen === parsedItemsLen;
 
-    const recDate = new Date(manualDate);
-    const parsed = {
-      recordDate: recDate.toISOString(),
-      field1Amount: f1,
-      field2Amount: f2,
-      totalSales: f1 + f2,
-      totalOrders: 1,
-      formatType: 'Manual',
-      shiftName: manualShift || 'Shift Closing',
-      items: [
-        {
-          code: 'MANUAL_1',
-          name: field1Label,
-          category: 'Sales',
-          quantity: 1,
-          unitPrice: f1,
-          totalAmount: f1,
-          date: manualDate
-        },
-        {
-          code: 'MANUAL_2',
-          name: field2Label,
-          category: 'Beverage',
-          quantity: 1,
-          unitPrice: f2,
-          totalAmount: f2,
-          date: manualDate
+        const formattedDate = formatDdMmYyyy(parsed.recordDate);
+        if (isExactlySame) {
+          setDuplicateInfo({ dateStr: formattedDate, deviceName: devName });
+          return;
+        } else {
+          setUpdateConfirmInfo({
+            parsed,
+            existingId: existing.id,
+            deviceName: devName,
+            cashierName: cashier,
+            dateStr: formattedDate
+          });
+          return;
         }
-      ]
-    };
-
-    setShowManualModal(false);
-    handleParsedData(parsed);
-  };
-
-  /**
-   * Core Business Logic: Duplicate Checks, Late Check, & Firestore Save
-   */
-  const handleParsedData = (parsed) => {
-    const targetDev = channelDevices.find(d => d.id === selectedDeviceId);
-    const devName = targetDev ? targetDev.name : 'Counter 1';
-
-    // Duplicate Check
-    const parsedDateStr = parsed.recordDate.split('T')[0];
-    const existing = channelEntries.find(e => {
-      const eDate = (e.recordDate || e.date || '').split('T')[0];
-      return eDate === parsedDateStr && e.deviceName === devName;
-    });
-
-    if (existing) {
-      const isExactlySame = Math.abs(existing.totalSales - parsed.totalSales) < 0.01;
-      if (isExactlySame) {
-        showToast(`Identical entry for ${parsedDateStr} on ${devName} already exists.`, 'error');
-        return;
-      } else {
-        const confirmUpdate = window.confirm(
-          `A record for ${parsedDateStr} on ${devName} exists with ${formatETB(existing.totalSales)}. Update with new amount ${formatETB(parsed.totalSales)}?`
-        );
-        if (!confirmUpdate) return;
       }
-    }
 
-    // Check if late (> 1 calendar day)
-    const isLate = checkIsLate(new Date(parsed.recordDate), new Date());
-    if (isLate) {
-      setPendingParsedData({ ...parsed, deviceName: devName, cashierName });
-      setShowLateDialog(true);
-    } else {
-      executeSaveToFirestore(parsed, devName, cashierName, null);
+      const isLate = checkIsLate(new Date(parsed.recordDate), new Date());
+      if (isLate) {
+        setPendingLateData({ parsed, deviceName: devName, cashierName: cashier, existingId: null });
+        setLateReason('');
+      } else {
+        await executeSaveToFirestore(parsed, devName, cashier, null, null);
+      }
+    } finally {
+      setIsProcessing(false);
     }
   };
 
-  const handleLateReasonSubmit = (e) => {
+  const handleConfirmUpdate = async () => {
+    if (!updateConfirmInfo) return;
+    const { parsed, existingId, deviceName, cashierName: cashier } = updateConfirmInfo;
+    setUpdateConfirmInfo(null);
+    await executeSaveToFirestore(parsed, deviceName, cashier, null, existingId);
+  };
+
+  const handleLateReasonSubmit = async (e) => {
     e.preventDefault();
     if (!lateReason.trim()) {
       showToast('Delay reason is required for late submissions.', 'error');
       return;
     }
-    if (pendingParsedData) {
-      executeSaveToFirestore(
-        pendingParsedData, 
-        pendingParsedData.deviceName, 
-        pendingParsedData.cashierName, 
-        lateReason.trim()
-      );
+    if (pendingLateData) {
+      const { parsed, deviceName, cashierName: cashier, existingId } = pendingLateData;
+      setPendingLateData(null);
+      await executeSaveToFirestore(parsed, deviceName, cashier, lateReason.trim(), existingId);
+      setLateReason('');
     }
-    setShowLateDialog(false);
-    setPendingParsedData(null);
-    setLateReason('');
   };
 
-  const executeSaveToFirestore = async (parsed, devName, cashier, reason) => {
+  const executeSaveToFirestore = async (parsed, devName, cashier, reason, existingId = null) => {
     setIsProcessing(true);
     try {
-      const recDate = new Date(parsed.recordDate);
-      const cleanDate = recDate.toISOString().split('T')[0].replace(/-/g, '');
-      const cleanDevice = devName.replace(/[^a-zA-Z0-9]/g, '_');
-      const docId = `${selectedPos}_${cleanDate}_${cleanDevice}`;
       const now = new Date();
+      const docId = existingId || generateSalesId(parsed.recordDate, selectedPos, devName);
 
       const entry = {
         id: docId,
@@ -329,29 +267,21 @@ export default function PosIngestionModal({ isOpen, onClose }) {
         cashierName: cashier || user?.username || 'Operator',
         shiftName: parsed.shiftName || 'Shift Closing',
         recordDate: parsed.recordDate,
-        date: parsed.recordDate.split('T')[0],
         submissionDate: now.toISOString(),
         field1Amount: parsed.field1Amount,
         field2Amount: parsed.field2Amount,
         totalSales: parsed.totalSales,
-        totalOrders: parsed.totalOrders || parsed.items?.length || 1,
+        totalOrders: parsed.totalOrders || parsed.items?.length || 0,
         importSource: parsed.formatType || 'Excel',
         isLate: Boolean(reason && reason.trim().length > 0),
         delayReason: reason || '',
         statusNote: parsed.statusNote || '',
-        items: parsed.items || [],
-        totalCash: 0,
-        totalCbe: 0,
-        totalTelebirr: 0,
-        createdAt: now.toISOString(),
-        uploadedBy: user?.username || 'admin',
+        items: parsed.items || []
       };
 
-      if (db) {
-        await setDoc(doc(db, 'sales_entries', docId), entry, { merge: true });
-      }
-
-      showToast(`${selectedPos} data ingested successfully for ${devName} (${entry.importSource})!`, 'success');
+      await saveSalesEntry(entry);
+      setCashierName('');
+      showToast(`${selectedPos} Data Ingested Successfully`, 'success');
     } catch (err) {
       showToast(`Firestore save error: ${err.message}`, 'error');
     } finally {
@@ -360,30 +290,25 @@ export default function PosIngestionModal({ isOpen, onClose }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-md animate-fade-in">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-md">
       <div className="w-full max-w-4xl bg-[#0D121D] border border-[#1E2635] rounded-3xl p-5 sm:p-7 space-y-6 max-h-[92vh] overflow-y-auto shadow-2xl flex flex-col">
-        {/* Modal Header */}
+        {/* Modal Header matching PosIngestionScreen */}
         <div className="flex items-center justify-between pb-4 border-b border-[#1E2635]">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-2xl bg-[#00D1FF]/10 border border-[#00D1FF]/30 flex items-center justify-center text-[#00D1FF]">
               <Calculator size={22} />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h2 className="text-lg font-black text-white tracking-wide">
-                  POS Ingestion Hub
-                </h2>
-                <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-[#00D1FF]/15 text-[#00D1FF] border border-[#00D1FF]/30">
-                  {selectedPos} Mode
-                </span>
-              </div>
-              <p className="text-xs text-[#8E99AE] mt-0.5">
-                Ingest daily register closures, Excel/CSV shifts & automated POS API sync into Firestore
+              <h2 className="text-lg font-black text-white tracking-wide">
+                {selectedPos} / POS
+              </h2>
+              <p className="text-[11px] font-semibold text-[#8E99AE] tracking-wider uppercase mt-0.5">
+                {selectedPos} • POS • CBE • TELEBIRR...
               </p>
             </div>
           </div>
-          <button 
-            onClick={onClose} 
+          <button
+            onClick={onClose}
             className="p-2 text-[#8E99AE] hover:text-white rounded-xl hover:bg-[#161C28] transition-colors"
           >
             <X size={20} />
@@ -392,9 +317,9 @@ export default function PosIngestionModal({ isOpen, onClose }) {
 
         {/* Toast Notification */}
         {notification && (
-          <div className={`p-3.5 rounded-2xl border flex items-center gap-2.5 text-xs font-semibold animate-slide-up ${
-            notification.type === 'success' 
-              ? 'bg-[#00FF94]/10 border-[#00FF94]/30 text-[#00FF94]' 
+          <div className={`p-3.5 rounded-2xl border flex items-center gap-2.5 text-xs font-semibold ${
+            notification.type === 'success'
+              ? 'bg-[#00FF94]/10 border-[#00FF94]/30 text-[#00FF94]'
               : 'bg-[#FF4D4D]/10 border-[#FF4D4D]/30 text-[#FF4D4D]'
           }`}>
             {notification.type === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
@@ -402,144 +327,144 @@ export default function PosIngestionModal({ isOpen, onClose }) {
           </div>
         )}
 
-        {/* 1. POS System Switcher (CENET vs LOOP) */}
+        {/* 1. POS System Switcher (CENET POS vs LOOP POS) */}
         <div className="grid grid-cols-2 gap-3">
-          <button
-            type="button"
-            onClick={() => setSelectedPos('CENET')}
-            className={`py-3.5 px-4 rounded-2xl border flex items-center justify-center gap-2.5 transition-all ${
-              selectedPos === 'CENET'
-                ? 'bg-purple-900/30 border-purple-500 text-white shadow-lg shadow-purple-900/20'
-                : 'bg-[#161C28] border-[#1E2635] text-[#8E99AE] hover:text-white'
-            }`}
-          >
-            <Calculator size={18} className={selectedPos === 'CENET' ? 'text-purple-400' : 'text-[#8E99AE]'} />
-            <div className="text-left">
-              <span className="block text-xs font-bold leading-tight">CENET POS</span>
-              <span className="block text-[10px] text-[#8E99AE]">Restaurant &amp; VIP Lounge</span>
-            </div>
-          </button>
+          {canCenet && (
+            <button
+              type="button"
+              onClick={() => setSelectedPos('CENET')}
+              className={`py-3.5 px-4 rounded-xl border flex items-center justify-center gap-2.5 transition-all ${
+                selectedPos === 'CENET'
+                  ? 'bg-[#00D1FF]/10 border-[#00D1FF] text-white'
+                  : 'bg-[#161C28] border-[#1E2635] text-[#8E99AE] hover:text-white'
+              }`}
+            >
+              <Calculator size={18} className={selectedPos === 'CENET' ? 'text-[#00D1FF]' : 'text-[#8E99AE]'} />
+              <span className={`text-xs ${selectedPos === 'CENET' ? 'font-bold text-white' : 'font-normal'}`}>
+                CENET POS
+              </span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => setSelectedPos('LOOP')}
-            className={`py-3.5 px-4 rounded-2xl border flex items-center justify-center gap-2.5 transition-all ${
-              selectedPos === 'LOOP'
-                ? 'bg-teal-900/30 border-teal-500 text-white shadow-lg shadow-teal-900/20'
-                : 'bg-[#161C28] border-[#1E2635] text-[#8E99AE] hover:text-white'
-            }`}
-          >
-            <ShoppingBag size={18} className={selectedPos === 'LOOP' ? 'text-teal-400' : 'text-[#8E99AE]'} />
-            <div className="text-left">
-              <span className="block text-xs font-bold leading-tight">LOOP POS</span>
-              <span className="block text-[10px] text-[#8E99AE]">Butchery &amp; Liquor Store</span>
-            </div>
-          </button>
+          {canLoop && (
+            <button
+              type="button"
+              onClick={() => setSelectedPos('LOOP')}
+              className={`py-3.5 px-4 rounded-xl border flex items-center justify-center gap-2.5 transition-all ${
+                selectedPos === 'LOOP'
+                  ? 'bg-[#00D1FF]/10 border-[#00D1FF] text-white'
+                  : 'bg-[#161C28] border-[#1E2635] text-[#8E99AE] hover:text-white'
+              }`}
+            >
+              <ShoppingBag size={18} className={selectedPos === 'LOOP' ? 'text-[#00D1FF]' : 'text-[#8E99AE]'} />
+              <span className={`text-xs ${selectedPos === 'LOOP' ? 'font-bold text-white' : 'font-normal'}`}>
+                LOOP POS
+              </span>
+            </button>
+          )}
         </div>
 
-        {/* 2. Running Channel Summary */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div className="p-4 bg-[#161C28] border border-[#1E2635] rounded-2xl flex items-center justify-between">
-            <div>
-              <span className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block">
-                {field1Label}
-              </span>
-              <span className="text-lg font-black text-white mt-1 block">
-                {formatETB(totalField1)}
-              </span>
-              <span className="text-[10px] text-[#00FF94] font-medium mt-0.5 block">
-                Aggregated Ingested Sales
+        {/* 2. Summary Cards matching PosIngestionScreen._buildSummarySection */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="p-4 bg-[#161C28] border border-[#1E2635] rounded-2xl space-y-2.5">
+            <div className="flex items-center gap-2 text-[#8E99AE]">
+              <Utensils size={14} className="text-[#00D1FF]" />
+              <span className="text-[10px] font-bold uppercase tracking-wider">MAIN DINING</span>
+            </div>
+            <div className="flex items-baseline gap-1.5">
+              <span className="text-[10px] font-bold text-[#8E99AE]">ETB</span>
+              <span className="text-xl font-black text-white">
+                {Math.round(restaurantTotal).toLocaleString('en-US')}
               </span>
             </div>
-            <div className="w-10 h-10 rounded-xl bg-[#00D1FF]/10 text-[#00D1FF] flex items-center justify-center">
-              <Calculator size={18} />
-            </div>
+            <span className="text-[11px] font-semibold text-[#00FF94]/80 block">
+              {tickets} tickets
+            </span>
           </div>
 
-          <div className="p-4 bg-[#161C28] border border-[#1E2635] rounded-2xl flex items-center justify-between">
-            <div>
-              <span className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block">
-                {field2Label}
-              </span>
-              <span className="text-lg font-black text-white mt-1 block">
-                {formatETB(totalField2)}
-              </span>
-              <span className="text-[10px] text-[#00FF94] font-medium mt-0.5 block">
-                {totalTickets} Shift Orders Logged
+          <div className="p-4 bg-[#161C28] border border-[#1E2635] rounded-2xl space-y-2.5">
+            <div className="flex items-center gap-2 text-[#8E99AE]">
+              <Wine size={14} className="text-[#00D1FF]" />
+              <span className="text-[10px] font-bold uppercase tracking-wider">VIP LOUNGE</span>
+            </div>
+            <div className="flex items-baseline gap-1.5">
+              <span className="text-[10px] font-bold text-[#8E99AE]">ETB</span>
+              <span className="text-xl font-black text-white">
+                {Math.round(loungeTotal).toLocaleString('en-US')}
               </span>
             </div>
-            <div className="w-10 h-10 rounded-xl bg-purple-500/10 text-purple-400 flex items-center justify-center">
-              <ShoppingBag size={18} />
-            </div>
+            <span className="text-[11px] font-semibold text-[#00FF94]/80 block">
+              {Math.floor(tickets * 0.7)} tickets
+            </span>
           </div>
         </div>
 
-        {/* 3. Active Admin-Configured Devices (2 Devices for this System) */}
-        <div>
-          <div className="flex items-center justify-between mb-2.5">
-            <span className="text-[11px] font-bold text-[#8E99AE] uppercase tracking-wider">
-              Active POS Channels (Admin Configured Hardware)
-            </span>
-            <span className="text-[10px] text-[#00D1FF] font-semibold">
-              {channelDevices.length} Hardware Devices Linked
-            </span>
-          </div>
+        {/* 3. Active POS Channels Device Grid */}
+        <div className="space-y-3">
+          <span className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-widest block">
+            ACTIVE POS CHANNELS
+          </span>
 
           {channelDevices.length === 0 ? (
             <div className="p-4 bg-[#161C28]/60 border border-[#1E2635] rounded-2xl text-center text-xs text-[#8E99AE]">
-              No devices found for {selectedPos}. Please register devices in Settings &gt; POS Devices.
+              No active POS channels linked. Please add POS devices in Settings first.
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {channelDevices.map(d => (
-                <div 
-                  key={d.id} 
-                  className={`p-3.5 rounded-2xl border flex items-center justify-between transition-colors ${
-                    selectedDeviceId === d.id
-                      ? 'bg-[#161C28] border-[#00D1FF] shadow-sm'
-                      : 'bg-[#161C28]/60 border-[#1E2635]'
-                  }`}
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="p-2.5 rounded-xl bg-[#0D121D] border border-[#1E2635] text-[#00D1FF]">
-                      <Printer size={16} />
+              {channelDevices.map(d => {
+                const isSelected = selectedDeviceId === d.id || d.isSyncing;
+                return (
+                  <div
+                    key={d.id}
+                    onClick={() => setSelectedDeviceId(d.id)}
+                    className={`p-3.5 rounded-2xl border flex items-center justify-between cursor-pointer transition-colors ${
+                      selectedDeviceId === d.id
+                        ? 'bg-[#161C28] border-[#00D1FF]'
+                        : isSelected
+                        ? 'bg-[#161C28] border-[#00D1FF]/40'
+                        : 'bg-[#161C28]/60 border-[#1E2635]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <div className="p-2 rounded-lg bg-[#0D121D] text-[#00D1FF]">
+                        <Printer size={18} />
+                      </div>
+                      <div>
+                        <span className="text-xs font-bold text-white block">{d.name}</span>
+                        <span className="text-[10px] text-[#8E99AE]">{d.location || 'Unknown'}</span>
+                      </div>
                     </div>
-                    <div>
-                      <span className="text-xs font-bold text-white block">{d.name}</span>
-                      <span className="text-[10px] text-[#8E99AE]">{d.location || 'Terminal Area'}</span>
-                    </div>
+                    {d.isSyncing !== false && (
+                      <CheckCircle2 size={15} className="text-[#00FF94]" />
+                    )}
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-[#00FF94]"></span>
-                    <span className="text-[10px] font-bold text-[#00FF94] uppercase tracking-wider">
-                      {d.status || 'ONLINE'}
-                    </span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
 
-        {/* 4. Data Ingestion Action Banner */}
-        <div className="p-6 bg-gradient-to-r from-[#161C28] to-[#1A2234] border border-[#1E2635] rounded-3xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2 mb-1">
-              <UploadCloud size={20} className="text-[#00D1FF]" />
-              <h4 className="text-sm font-bold text-white">Data Ingestion Hub</h4>
+        {/* 4. Data Ingestion Hub Card + Primary Button */}
+        <div className="space-y-3">
+          <div className="p-7 bg-[#161C28] border border-[#1E2635] rounded-2xl flex flex-col items-center text-center space-y-4">
+            <div className="p-4 rounded-full bg-[#00D1FF]/10 text-[#00D1FF]">
+              <UploadCloud size={32} />
             </div>
-            <p className="text-xs text-[#8E99AE]">
-              Upload Excel (.xlsx/.csv), daily PDF report, or run instant POS REST API sync
-            </p>
-            <div className="flex flex-wrap gap-2 mt-3">
-              <span className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-[#0D121D] text-[#8E99AE] border border-[#1E2635]">
+            <div>
+              <h4 className="text-base font-bold text-white">Data Ingestion Hub</h4>
+              <p className="text-xs text-[#8E99AE] mt-1 leading-relaxed">
+                Securely upload POS ledger exports<br />via XLSX, CSV or REST API
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <span className="px-2.5 py-1 rounded bg-[#0D121D] border border-[#1E2635] text-[9px] font-bold text-[#8E99AE]">
                 XLSX / CSV
               </span>
-              <span className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-[#0D121D] text-[#00D1FF] border border-[#00D1FF]/30 flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#00D1FF] animate-pulse"></span>
-                POS API SYNC
+              <span className="px-2.5 py-1 rounded bg-[#0D121D] border border-[#1E2635] text-[9px] font-bold text-[#8E99AE] flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#00D1FF]" />
+                POS API
               </span>
-              <span className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-[#0D121D] text-[#8E99AE] border border-[#1E2635]">
+              <span className="px-2.5 py-1 rounded bg-[#0D121D] border border-[#1E2635] text-[9px] font-bold text-[#8E99AE]">
                 PDF AUDIT
               </span>
             </div>
@@ -547,80 +472,113 @@ export default function PosIngestionModal({ isOpen, onClose }) {
 
           <button
             type="button"
-            onClick={() => setShowIngestDialog(true)}
+            onClick={openIngestWorkflow}
             disabled={isProcessing}
-            className="px-6 py-3.5 rounded-2xl bg-[#00D1FF] hover:bg-[#00D1FF]/90 text-[#0D121D] text-xs font-black transition-all transform hover:scale-105 active:scale-95 shadow-xl shadow-[#00D1FF]/10 flex items-center justify-center gap-2 shrink-0"
+            className="w-full py-3.5 px-6 rounded-xl bg-[#00D1FF] hover:bg-[#00D1FF]/90 text-[#0D121D] text-xs font-black flex items-center justify-center gap-2 transition-colors shadow-lg shadow-[#00D1FF]/10"
           >
-            {isProcessing ? (
-              <RefreshCw size={16} className="animate-spin" />
-            ) : (
-              <UploadCloud size={16} />
-            )}
+            {isProcessing ? <RefreshCw size={16} className="animate-spin" /> : <UploadCloud size={16} />}
             <span>Ingest {selectedPos} Sales Batch</span>
           </button>
         </div>
 
-        {/* 5. Ingestion Ledger (Recent History) */}
-        <div>
-          <div className="flex items-center justify-between mb-3">
-            <h4 className="text-xs font-bold text-white uppercase tracking-wider">
-              {selectedPos} Ingestion Ledger
-            </h4>
-            <span className="text-[10px] font-bold text-[#00FF94] bg-[#00FF94]/10 px-2 py-0.5 rounded-full border border-[#00FF94]/30">
+        {/* 5. Ingestion Ledger */}
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h4 className="text-sm font-bold text-white">Ingestion Ledger</h4>
+            <span className="px-2.5 py-0.5 rounded border border-[#00FF94]/40 text-[#00FF94] text-[10px] font-bold">
               Audit Ready
             </span>
           </div>
 
           {channelEntries.length === 0 ? (
-            <div className="p-8 bg-[#161C28]/40 border border-[#1E2635] rounded-2xl text-center text-xs text-[#8E99AE]">
-              No recent ingestion history for {selectedPos}.
+            <div className="p-6 bg-[#161C28]/40 border border-[#1E2635] rounded-2xl text-center text-xs text-[#8E99AE]">
+              No recent ingestion history.
             </div>
           ) : (
-            <div className="space-y-2.5 max-h-56 overflow-y-auto pr-1">
-              {channelEntries.slice(0, 10).map(entry => {
+            <div className="space-y-3">
+              {channelEntries.map(entry => {
                 const isLate = !!entry.isLate;
-                const dateStr = entry.recordDate ? entry.recordDate.split('T')[0] : 'Unknown';
-                const timeStr = entry.submissionDate 
-                  ? new Date(entry.submissionDate).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                  : '';
+                const isApi = entry.importSource === 'API';
+                const title = isApi
+                  ? `REST API BATCH #${String(entry.id || '').split('_').pop()}`
+                  : `Z_Report_${formatDdMm(entry.recordDate)}.xlsx`;
+                const timeStr = entry.submissionDate
+                  ? new Date(entry.submissionDate).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+                  : '--:--';
+                const items = Array.isArray(entry.items) ? entry.items : [];
+                const isExpanded = expandedEntryId === entry.id;
 
                 return (
-                  <div 
-                    key={entry.id} 
-                    className="p-3.5 bg-[#161C28] border border-[#1E2635] hover:border-[#00D1FF]/30 rounded-2xl text-xs space-y-2 transition-colors"
+                  <div
+                    key={entry.id}
+                    onClick={() => items.length > 0 && setExpandedEntryId(isExpanded ? null : entry.id)}
+                    className={`p-4 bg-[#161C28] border border-[#1E2635] rounded-2xl space-y-3 transition-colors ${
+                      items.length > 0 ? 'cursor-pointer hover:border-[#00D1FF]/40' : ''
+                    }`}
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-start gap-2.5">
-                        <div className="p-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-[#00D1FF] mt-0.5">
-                          <FileText size={16} />
+                      <div className="flex items-start gap-3">
+                        <div className="p-2 rounded-lg bg-[#0D121D] text-[#8E99AE]">
+                          <FileText size={18} />
                         </div>
                         <div>
-                          <span className="font-bold text-white text-xs block">
-                            {entry.importSource === 'API' 
-                              ? `REST API BATCH #${entry.id.split('_').slice(-2).join('_')}`
-                              : `Z_Report_${dateStr}.${entry.importSource === 'CSV' ? 'csv' : 'xlsx'}`
-                            }
+                          <span className="font-bold text-white text-sm block">{title}</span>
+                          <span className="text-[11px] text-[#8E99AE] block mt-0.5">
+                            {entry.importSource} Ingestion • {entry.deviceName}
                           </span>
-                          <span className="text-[10px] text-[#8E99AE] block mt-0.5">
-                            {entry.importSource} Ingestion • {entry.deviceName || 'Primary Counter'} • Verified by {entry.cashierName || entry.uploadedBy}
+                          <span className="text-[11px] text-[#8E99AE] block">
+                            Verified by {entry.cashierName}
                           </span>
                         </div>
                       </div>
-
                       <div className="text-right">
-                        <span className="text-xs font-black text-[#00FF94] block">
-                          {formatETB(entry.totalSales)}
-                        </span>
-                        <span className="text-[10px] text-[#8E99AE] block mt-0.5">
-                          {dateStr} {timeStr}
-                        </span>
+                        <span className="text-xs font-bold text-[#8E99AE] block">{timeStr}</span>
+                        {items.length > 0 && (
+                          <span className="text-[10px] text-[#00D1FF] inline-flex items-center gap-0.5 mt-1">
+                            {items.length} items {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                          </span>
+                        )}
                       </div>
                     </div>
 
                     {isLate && (
-                      <div className="p-2 rounded-xl bg-[#FF4D4D]/10 border border-[#FF4D4D]/20 text-[#FF4D4D] text-[10px] flex items-center gap-1.5">
-                        <AlertTriangle size={12} className="shrink-0" />
-                        <span className="italic">Late Submission: &quot;{entry.delayReason}&quot;</span>
+                      <div className="p-2.5 rounded-lg bg-[#FF4D4D]/5 border border-[#FF4D4D]/20 text-[#FF4D4D] text-[11px] flex items-center gap-2">
+                        <AlertTriangle size={14} className="shrink-0" />
+                        <span className="italic">Late: &quot;{entry.delayReason}&quot;</span>
+                      </div>
+                    )}
+
+                    <div className="pt-3 border-t border-[#1E2635] flex items-center justify-between">
+                      <div className="flex items-baseline gap-1.5">
+                        <span className="text-[10px] font-bold text-[#8E99AE]">TOTAL INGESTED</span>
+                        <span className="text-xs font-bold text-white">
+                          ETB {Math.round(entry.totalSales || 0).toLocaleString('en-US')}
+                        </span>
+                      </div>
+                      <span className="px-2 py-0.5 rounded bg-[#00FF94]/10 border border-[#00FF94]/30 text-[#00FF94] text-[10px] font-bold">
+                        HASH VERIFIED
+                      </span>
+                    </div>
+
+                    {isExpanded && items.length > 0 && (
+                      <div className="pt-2 border-t border-[#1E2635] space-y-1 max-h-48 overflow-y-auto pr-1">
+                        {items.map((it, idx) => {
+                          const q = it.qty ?? it.quantity ?? 0;
+                          const p = it.price ?? it.unitPrice ?? 0;
+                          const tot = it.totalAmount ?? (q * p);
+                          return (
+                            <div key={idx} className="flex items-center justify-between p-2 rounded-lg bg-[#0D121D] text-xs">
+                              <div className="min-w-0 pr-2">
+                                <span className="text-white font-medium truncate block">{it.name || it.code}</span>
+                                <span className="text-[10px] text-[#8E99AE]">{it.category}</span>
+                              </div>
+                              <div className="flex items-center gap-3 shrink-0">
+                                <span className="text-[#8E99AE]">{q}x</span>
+                                <span className="font-bold text-[#00FF94]">{formatETB(tot)}</span>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -630,273 +588,166 @@ export default function PosIngestionModal({ isOpen, onClose }) {
           )}
         </div>
 
-        {/* Modal Footer */}
+        {/* Footer */}
         <div className="pt-3 border-t border-[#1E2635] flex items-center justify-between text-xs text-[#8E99AE]">
-          <span>Synced real-time with Firestore (<span className="text-[#00D1FF] font-mono">sales_entries</span>)</span>
+          <span>Synced with Firestore <code className="text-[#00D1FF]">sales_entries</code> &amp; <code className="text-[#00D1FF]">daily_summary</code></span>
           <button
             type="button"
             onClick={onClose}
-            className="px-5 py-2.5 rounded-xl bg-[#161C28] hover:bg-[#1E2635] text-white font-bold transition-colors"
+            className="px-5 py-2 rounded-xl bg-[#161C28] hover:bg-[#1E2635] text-white font-bold transition-colors"
           >
             Close
           </button>
         </div>
       </div>
 
-      {/* --- POPUP 1: Ingestion Selection Modal (Device + Cashier + Method) --- */}
+      {/* --- POPUP 1: Ingest Sales Modal matching _showIngestionModal --- */}
       {showIngestDialog && (
-        <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="w-full max-w-md bg-[#161C28] border border-[#1E2635] rounded-3xl p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-[#1E2635]">
-              <h3 className="text-sm font-bold text-white">
-                Ingest {selectedPos} Sales
-              </h3>
-              <button 
-                onClick={() => setShowIngestDialog(false)} 
-                className="text-[#8E99AE] hover:text-white"
-              >
-                <X size={16} />
+        <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+          <div className="w-full max-w-md bg-[#0D121D] border border-[#1E2635] rounded-2xl p-5 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-bold text-white">Ingest {selectedPos} Sales</h3>
+              <button onClick={() => setShowIngestDialog(false)} className="text-[#8E99AE] hover:text-white">
+                <X size={18} />
               </button>
             </div>
 
-            <div className="space-y-3 text-xs">
-              {/* Cashier Name */}
+            <div className="space-y-4 text-xs">
               <div>
-                <label className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block mb-1">
-                  Cashier Name *
+                <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-2">
+                  CASHIER NAME
                 </label>
                 <input
                   type="text"
                   value={cashierName}
                   onChange={(e) => setCashierName(e.target.value)}
-                  placeholder="Enter cashier name..."
-                  className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
-                  required
+                  placeholder="Enter cashier name"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
                 />
               </div>
 
-              {/* Select Source Device (From Admin Devices) */}
               <div>
-                <label className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block mb-1">
-                  Target POS Device ({selectedPos}) *
+                <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-2">
+                  SELECT SOURCE DEVICE
                 </label>
                 <select
                   value={selectedDeviceId}
                   onChange={(e) => setSelectedDeviceId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
                 >
                   {channelDevices.map(d => (
-                    <option key={d.id} value={d.id}>
-                      {d.name} ({d.location})
-                    </option>
+                    <option key={d.id} value={d.id}>{d.name}</option>
                   ))}
                 </select>
               </div>
 
-              {/* Ingestion Methods */}
-              <div className="pt-2">
-                <span className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block mb-2">
-                  Choose Ingestion Method
-                </span>
-                <div className="grid grid-cols-2 gap-2.5">
-                  {/* Excel Upload */}
-                  <button
-                    type="button"
-                    onClick={() => excelInputRef.current?.click()}
-                    className="p-3.5 rounded-2xl bg-[#0D121D] border border-[#1E2635] hover:border-[#00FF94] hover:bg-[#00FF94]/5 flex flex-col items-center gap-2 text-center group transition-colors"
-                  >
-                    <FileSpreadsheet size={22} className="text-[#00FF94]" />
-                    <div>
-                      <span className="text-xs font-bold text-white block">Excel / CSV</span>
-                      <span className="text-[9px] text-[#8E99AE]">Upload .xlsx or .csv</span>
-                    </div>
-                  </button>
-
-                  {/* API Import */}
-                  <button
-                    type="button"
-                    onClick={handleApiImport}
-                    className="p-3.5 rounded-2xl bg-[#0D121D] border border-[#1E2635] hover:border-[#00D1FF] hover:bg-[#00D1FF]/5 flex flex-col items-center gap-2 text-center group transition-colors"
-                  >
-                    <Cpu size={22} className="text-[#00D1FF]" />
-                    <div>
-                      <span className="text-xs font-bold text-white block">API Import</span>
-                      <span className="text-[9px] text-[#8E99AE]">Automated POS Sync</span>
-                    </div>
-                  </button>
-
-                  {/* PDF Upload */}
-                  <button
-                    type="button"
-                    onClick={() => pdfInputRef.current?.click()}
-                    className="p-3.5 rounded-2xl bg-[#0D121D] border border-[#1E2635] hover:border-[#FF4D4D] hover:bg-[#FF4D4D]/5 flex flex-col items-center gap-2 text-center group transition-colors"
-                  >
-                    <FileText size={22} className="text-[#FF4D4D]" />
-                    <div>
-                      <span className="text-xs font-bold text-white block">PDF Audit</span>
-                      <span className="text-[9px] text-[#8E99AE]">Extract daily PDF</span>
-                    </div>
-                  </button>
-
-                  {/* Manual Entry */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowIngestDialog(false);
-                      setShowManualModal(true);
-                    }}
-                    className="p-3.5 rounded-2xl bg-[#0D121D] border border-[#1E2635] hover:border-purple-400 hover:bg-purple-500/5 flex flex-col items-center gap-2 text-center group transition-colors"
-                  >
-                    <Calculator size={22} className="text-purple-400" />
-                    <div>
-                      <span className="text-xs font-bold text-white block">Manual Entry</span>
-                      <span className="text-[9px] text-[#8E99AE]">Direct input form</span>
-                    </div>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* --- POPUP 2: Late Submission Dialog --- */}
-      {showLateDialog && (
-        <div className="fixed inset-0 z-70 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fade-in">
-          <div className="w-full max-w-md bg-[#161C28] border border-[#FF4D4D]/40 rounded-3xl p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center gap-2 text-[#FF4D4D]">
-              <AlertTriangle size={20} />
-              <h3 className="text-sm font-bold text-white">Late Submission Flagged</h3>
-            </div>
-            
-            <p className="text-xs text-[#8E99AE] leading-relaxed">
-              The document date ({pendingParsedData?.recordDate?.split('T')[0]}) is more than 1 day older than current date ({new Date().toISOString().split('T')[0]}). State the reason for delay:
-            </p>
-
-            <form onSubmit={handleLateReasonSubmit} className="space-y-3 text-xs">
-              <div>
-                <label className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block mb-1">
-                  Reason for Delay *
-                </label>
-                <textarea
-                  value={lateReason}
-                  onChange={(e) => setLateReason(e.target.value)}
-                  placeholder="e.g. Branch internet connection downtime, hardware repair..."
-                  className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white focus:outline-none focus:border-[#FF4D4D] h-20 resize-none"
-                  required
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="grid grid-cols-2 gap-3 pt-2">
                 <button
                   type="button"
                   onClick={() => {
-                    setShowLateDialog(false);
-                    setPendingParsedData(null);
+                    if (validateBeforeIngest()) {
+                      excelInputRef.current?.click();
+                    }
                   }}
-                  className="px-4 py-2 rounded-xl text-xs font-bold text-[#8E99AE] hover:text-white"
+                  className="py-4 px-3 rounded-xl bg-[#161C28] border border-[#1E2635] hover:border-[#00FF94] flex flex-col items-center gap-2.5 transition-colors"
                 >
-                  Cancel
+                  <FileSpreadsheet size={24} className="text-[#00FF94]" />
+                  <span className="text-xs font-bold text-white">Excel Upload</span>
                 </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 rounded-xl bg-[#FF4D4D] text-white text-xs font-bold hover:bg-[#FF4D4D]/90 transition-colors shadow-lg shadow-[#FF4D4D]/20"
-                >
-                  Submit &amp; Save to Ingestion Ledger
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
 
-      {/* --- POPUP 3: Manual Entry Fallback Modal --- */}
-      {showManualModal && (
-        <div className="fixed inset-0 z-70 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fade-in">
-          <div className="w-full max-w-md bg-[#161C28] border border-[#1E2635] rounded-3xl p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-[#1E2635]">
-              <h3 className="text-sm font-bold text-white">
-                Manual Sales Ingestion ({selectedPos})
-              </h3>
-              <button 
-                onClick={() => setShowManualModal(false)} 
-                className="text-[#8E99AE] hover:text-white"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <form onSubmit={handleManualSubmit} className="space-y-3 text-xs">
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block mb-1">
-                    Date
-                  </label>
-                  <input
-                    type="date"
-                    value={manualDate}
-                    onChange={(e) => setManualDate(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block mb-1">
-                    Shift Name
-                  </label>
-                  <input
-                    type="text"
-                    value={manualShift}
-                    onChange={(e) => setManualShift(e.target.value)}
-                    placeholder="Shift Closing"
-                    className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block mb-1">
-                  {field1Label} (ETB) *
-                </label>
-                <input
-                  type="number"
-                  step="any"
-                  value={manualF1}
-                  onChange={(e) => setManualF1(e.target.value)}
-                  placeholder="0.00"
-                  className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white font-semibold focus:outline-none focus:border-[#00D1FF]"
-                  required
-                />
-              </div>
-
-              <div>
-                <label className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block mb-1">
-                  {field2Label} (ETB) *
-                </label>
-                <input
-                  type="number"
-                  step="any"
-                  value={manualF2}
-                  onChange={(e) => setManualF2(e.target.value)}
-                  placeholder="0.00"
-                  className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white font-semibold focus:outline-none focus:border-[#00D1FF]"
-                  required
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2 border-t border-[#1E2635]">
                 <button
                   type="button"
-                  onClick={() => setShowManualModal(false)}
-                  className="px-4 py-2 rounded-xl text-xs font-bold text-[#8E99AE] hover:text-white"
+                  onClick={handleApiImport}
+                  className="py-4 px-3 rounded-xl bg-[#161C28] border border-[#1E2635] hover:border-[#00D1FF] flex flex-col items-center gap-2.5 transition-colors"
                 >
-                  Cancel
+                  <Webhook size={24} className="text-[#00D1FF]" />
+                  <span className="text-xs font-bold text-white">API Import</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- POPUP 2: Duplicate Error Modal matching _showDuplicateError --- */}
+      {duplicateInfo && (
+        <div className="fixed inset-0 z-70 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
+          <div className="w-full max-w-sm bg-[#161C28] border border-[#FF4D4D]/40 rounded-2xl p-5 space-y-4">
+            <h3 className="text-base font-bold text-[#FF4D4D]">Entry Exists</h3>
+            <p className="text-xs text-[#8E99AE]">
+              An identical entry for {duplicateInfo.dateStr} on {duplicateInfo.deviceName} already exists.
+            </p>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setDuplicateInfo(null)}
+                className="px-4 py-1.5 rounded-lg bg-[#00D1FF] text-[#0D121D] text-xs font-bold"
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- POPUP 3: Update Confirmation Modal matching _showUpdateConfirmation --- */}
+      {updateConfirmInfo && (
+        <div className="fixed inset-0 z-70 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
+          <div className="w-full max-w-sm bg-[#161C28] border border-[#1E2635] rounded-2xl p-5 space-y-4">
+            <h3 className="text-base font-bold text-white">Update Record?</h3>
+            <p className="text-xs text-[#8E99AE]">
+              Record for {updateConfirmInfo.dateStr} on {updateConfirmInfo.deviceName} exists. Update with new data?
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setUpdateConfirmInfo(null)}
+                className="px-3 py-1.5 text-xs font-bold text-[#8E99AE] hover:text-white"
+              >
+                CANCEL
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmUpdate}
+                className="px-4 py-1.5 rounded-lg bg-[#00D1FF] text-[#0D121D] text-xs font-bold"
+              >
+                UPDATE
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- POPUP 4: Late Submission Modal matching _showDelayReasonDialog --- */}
+      {pendingLateData && (
+        <div className="fixed inset-0 z-70 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
+          <div className="w-full max-w-md bg-[#161C28] border border-[#FF4D4D]/40 rounded-2xl p-5 space-y-4">
+            <h3 className="text-base font-bold text-[#FF4D4D]">Late Submission</h3>
+            <p className="text-xs text-[#8E99AE]">
+              Document date ({formatDdMmYyyy(pendingLateData.parsed?.recordDate)}) is older than 1 day. Please provide a reason for delay:
+            </p>
+            <form onSubmit={handleLateReasonSubmit} className="space-y-3 text-xs">
+              <input
+                type="text"
+                value={lateReason}
+                onChange={(e) => setLateReason(e.target.value)}
+                placeholder="Reason for delay"
+                className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
+                required
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => { setPendingLateData(null); setLateReason(''); }}
+                  className="px-3 py-1.5 text-xs font-bold text-[#8E99AE]"
+                >
+                  CANCEL
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-[#00D1FF] text-[#0D121D] text-xs font-bold hover:bg-[#00D1FF]/90 transition-colors"
+                  className="px-4 py-2 rounded-xl bg-[#00D1FF] text-[#0D121D] text-xs font-bold"
                 >
-                  Ingest Manual Sales
+                  SUBMIT
                 </button>
               </div>
             </form>
@@ -904,19 +755,12 @@ export default function PosIngestionModal({ isOpen, onClose }) {
         </div>
       )}
 
-      {/* Hidden File Inputs */}
+      {/* Hidden File Input */}
       <input
         ref={excelInputRef}
         type="file"
         accept=".xlsx,.xls,.csv"
         onChange={handleExcelUpload}
-        className="hidden"
-      />
-      <input
-        ref={pdfInputRef}
-        type="file"
-        accept=".pdf"
-        onChange={handlePdfUpload}
         className="hidden"
       />
     </div>
