@@ -24,6 +24,7 @@ export default function FbHubScreen({
   onOpenExpenseEntry,
   onOpenDailyExpenseReport,
   onOpenPurchaseEntry,
+  onOpenPurchaseReports,
   onOpenGoodsReceiving,
   onOpenDailyReceivingReport,
   onOpenManualSalesEntry,
@@ -79,7 +80,7 @@ export default function FbHubScreen({
           desc: 'Review historical supplier quotes and pricing fluctuations',
           badge: 'REPORTS',
           icon: FileText,
-          action: onOpenDailyReceivingReport,
+          action: onOpenPurchaseReports || onOpenDailyReceivingReport,
           visible: isAdmin || hasPermission(AppPermissions.purchaseView)
         }
       ]

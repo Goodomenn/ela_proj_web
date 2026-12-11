@@ -1,24 +1,37 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  ChevronLeft, 
-  ShoppingCart, 
-  Calendar, 
-  User, 
-  DollarSign, 
-  Package,
-  Plus
-} from 'lucide-react';
+import { ShoppingCart, Calendar, User, Plus, Lock, CheckCircle2 } from 'lucide-react';
 import FintechHeader from '../components/FintechHeader';
-import { FintechCard, FintechBadge } from '../components/FintechCard';
-import { subscribeToPurchases, formatETB } from '../services/firebaseClient';
+import { FintechBadge } from '../components/FintechCard';
+import { subscribeToPurchases, finalizePurchaseLog, formatETB } from '../services/firebaseClient';
+import { useAuth } from '../context/AuthContext';
+import { AppPermissions } from '../services/rbacService';
 
 export default function PurchaseReportsScreen({ onBack, onOpenPurchaseEntry }) {
+  const { user, isAdmin, hasPermission } = useAuth();
+  const canFinalizeLog = isAdmin || hasPermission(AppPermissions.purchaseEnterLog);
   const [purchases, setPurchases] = useState([]);
+  const [finalizingId, setFinalizingId] = useState(null);
 
   useEffect(() => {
     const unsub = subscribeToPurchases(setPurchases);
     return () => unsub();
   }, []);
+
+  const handleFinalizeLog = async (report) => {
+    if (!window.confirm('Finalize & lock this purchase report? Once LOGGED, items cannot be modified.')) return;
+    setFinalizingId(report.id);
+    try {
+      await finalizePurchaseLog({
+        reportId: report.id,
+        userId: user?.uid || 'admin',
+        userName: user?.username || 'dani'
+      });
+    } catch (err) {
+      alert('Failed to finalize log: ' + err.message);
+    } finally {
+      setFinalizingId(null);
+    }
+  };
 
   return (
     <div className="flex-1 flex flex-col min-h-screen">
@@ -41,7 +54,6 @@ export default function PurchaseReportsScreen({ onBack, onOpenPurchaseEntry }) {
       />
 
       <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
-        {/* Header Summary */}
         <div className="p-6 rounded-2xl bg-[#161C28] border border-[#1E2635] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div className="flex items-center gap-2 mb-1">
@@ -52,18 +64,15 @@ export default function PurchaseReportsScreen({ onBack, onOpenPurchaseEntry }) {
             </div>
             <h2 className="text-xl font-black text-white">Purchase Orders & Itemized Procurement</h2>
             <p className="text-xs text-[#8E99AE] mt-0.5">
-              Verified procurement history, supplier costs, and item quantities across all kitchen and butchery departments.
+              Synchronized with Firestore <code className="text-white">purchases/items</code> subcollections.
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="px-3 py-1.5 rounded-xl bg-[#0D121D] border border-[#1E2635] text-xs font-bold text-[#448AFF]">
-              {purchases.length} Purchase Orders
-            </span>
-          </div>
+          <span className="px-3 py-1.5 rounded-xl bg-[#0D121D] border border-[#1E2635] text-xs font-bold text-[#448AFF]">
+            {purchases.length} Purchase Reports
+          </span>
         </div>
 
-        {/* Web Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {purchases.length === 0 ? (
             <div className="col-span-full p-12 text-center bg-[#161C28]/50 border border-[#1E2635] rounded-2xl">
@@ -72,6 +81,10 @@ export default function PurchaseReportsScreen({ onBack, onOpenPurchaseEntry }) {
           ) : (
             purchases.map((p) => {
               const items = p.items || [];
+              const status = p.status || 'PENDING';
+              const isLogged = status === 'LOGGED';
+              const badgeColor = isLogged ? '#00FF94' : status === 'HAS_DENIED_ITEMS' ? '#FF4D4D' : status === 'RECEIVED' ? '#00D1FF' : '#448AFF';
+
               return (
                 <div key={p.id} className="p-5 bg-[#161C28] border border-[#1E2635] rounded-2xl space-y-4 hover:border-[#448AFF]/40 transition-colors flex flex-col justify-between">
                   <div>
@@ -81,10 +94,7 @@ export default function PurchaseReportsScreen({ onBack, onOpenPurchaseEntry }) {
                         <span className="text-xs font-bold text-white">{p.purchaseUserName || 'Purchaser'}</span>
                       </div>
 
-                      <FintechBadge 
-                        label={p.status || 'ORDERED'} 
-                        color="#448AFF" 
-                      />
+                      <FintechBadge label={status} color={badgeColor} />
                     </div>
 
                     <div className="grid grid-cols-2 gap-3 py-3 border-b border-[#1E2635] text-xs">
@@ -101,11 +111,14 @@ export default function PurchaseReportsScreen({ onBack, onOpenPurchaseEntry }) {
                     {items.length > 0 && (
                       <div className="mt-3 space-y-1.5">
                         <span className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1">Items ({items.length})</span>
-                        <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                        <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
                           {items.map((it, idx) => (
-                            <div key={idx} className="flex justify-between items-center p-2 rounded-lg bg-[#0D121D] border border-[#1E2635] text-xs">
-                              <span className="text-white font-medium truncate max-w-[150px]">{it.productName}</span>
-                              <div className="flex items-center gap-2">
+                            <div key={it.id || idx} className="flex justify-between items-center p-2 rounded-lg bg-[#0D121D] border border-[#1E2635] text-xs">
+                              <div className="min-w-0 pr-2">
+                                <span className="text-white font-medium truncate block max-w-[140px]">{it.productName}</span>
+                                <span className="text-[9px] text-[#8E99AE]">{it.receivingStatus || 'PENDING'}</span>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
                                 <span className="text-[#8E99AE]">{it.quantity}x</span>
                                 <span className="text-white font-semibold">{formatETB(it.totalCost || (it.quantity * it.costPerItem))}</span>
                               </div>
@@ -116,12 +129,30 @@ export default function PurchaseReportsScreen({ onBack, onOpenPurchaseEntry }) {
                     )}
                   </div>
 
-                  <div className="pt-3 border-t border-[#1E2635] flex items-center justify-between text-xs text-[#8E99AE]">
-                    <div className="flex items-center gap-1.5">
-                      <Calendar size={12} className="text-[#00D1FF]" />
-                      <span>{p.purchaseDate ? new Date(p.purchaseDate).toLocaleDateString() : 'Recent'}</span>
+                  <div className="pt-3 border-t border-[#1E2635] space-y-2.5">
+                    <div className="flex items-center justify-between text-xs text-[#8E99AE]">
+                      <div className="flex items-center gap-1.5">
+                        <Calendar size={12} className="text-[#00D1FF]" />
+                        <span>{p.purchaseDate ? new Date(p.purchaseDate).toLocaleDateString() : 'Recent'}</span>
+                      </div>
+                      <span className="font-mono text-[10px]">ID: {p.id.slice(0, 16)}</span>
                     </div>
-                    <span className="font-mono text-[10px]">ID: {p.id.slice(0, 8)}</span>
+
+                    {isLogged ? (
+                      <div className="flex items-center gap-1.5 text-[11px] text-[#00FF94] font-semibold">
+                        <CheckCircle2 size={13} />
+                        <span>Logged & Locked by @{p.loggedByName || 'Admin'}</span>
+                      </div>
+                    ) : canFinalizeLog && (
+                      <button
+                        disabled={finalizingId === p.id}
+                        onClick={() => handleFinalizeLog(p)}
+                        className="w-full py-2 rounded-xl bg-[#448AFF]/15 hover:bg-[#448AFF]/25 border border-[#448AFF]/40 text-[#448AFF] text-xs font-bold flex items-center justify-center gap-1.5"
+                      >
+                        <Lock size={13} />
+                        <span>{finalizingId === p.id ? 'Finalizing...' : 'Enter Log (Lock Report)'}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               );

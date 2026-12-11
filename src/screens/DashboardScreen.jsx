@@ -25,6 +25,9 @@ import {
   subscribeToSalesEntries, 
   subscribeToTransactions, 
   subscribeToOverShortageResolutions,
+  subscribeToReconciliationSettings,
+  subscribeToPosDevices,
+  doesTxMatchSelectedUserBanks,
   formatETB 
 } from '../services/firebaseClient';
 import { useAuth } from '../context/AuthContext';
@@ -48,18 +51,15 @@ export default function DashboardScreen({
   const [salesEntries, setSalesEntries] = useState([]);
   const [transactions, setTransactions] = useState([]);
   const [resolutions, setResolutions] = useState([]);
+  const [selectedUserBanks, setSelectedUserBanks] = useState([]);
+  const [posDevices, setPosDevices] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [selectedBanks, setSelectedBanks] = useState([
-    'Awash Bank',
-    'Bank of Abyssinia',
-    'CBE',
-    'CBE Birr',
-    'Telebirr'
-  ]);
 
   useEffect(() => {
     const unsubSales = subscribeToSalesEntries('ALL', (data) => setSalesEntries(data));
     const unsubTx = subscribeToTransactions((data) => setTransactions(data));
+    const unsubRec = subscribeToReconciliationSettings((cfg) => setSelectedUserBanks(cfg.selectedUserBanks || []));
+    const unsubPos = subscribeToPosDevices((devs) => setPosDevices(devs || []));
     const unsubRes = subscribeToOverShortageResolutions((data) => {
       setResolutions(data);
       setLoading(false);
@@ -68,6 +68,8 @@ export default function DashboardScreen({
     return () => {
       unsubSales();
       unsubTx();
+      unsubRec();
+      unsubPos();
       unsubRes();
     };
   }, []);
@@ -112,10 +114,23 @@ export default function DashboardScreen({
 
   const currentMonthTx = transactions.filter(t => {
     const d = new Date(t.timestamp || 0);
-    return d.getMonth() === currentMonth && d.getFullYear() === currentYear && t.isIncome !== false;
+    if (d.getMonth() !== currentMonth || d.getFullYear() !== currentYear) return false;
+    if (t.isIncome === false) return false;
+    return doesTxMatchSelectedUserBanks(t, selectedUserBanks);
   });
   const totalBankInbound = currentMonthTx.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
   const totalDifference = totalBankInbound - totalCenetSales;
+
+  // Format display tags for active user::bank selections
+  const displaySelectedTags = selectedUserBanks.length > 0
+    ? selectedUserBanks.map(k => {
+        if (k.includes('::')) {
+          const [u, b] = k.split('::');
+          return `${b} (${u})`;
+        }
+        return k;
+      })
+    : ['All User Bank Accounts Included'];
 
   return (
     <div className="flex-1 flex flex-col min-h-screen">
@@ -140,7 +155,9 @@ export default function DashboardScreen({
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#161C28] hover:bg-[#1A2232] border border-[#1E2635] text-[#00D1FF] text-xs font-bold transition-colors"
             >
               <Filter size={14} />
-              <span className="hidden sm:inline">Banks ({selectedBanks.length})</span>
+              <span className="hidden sm:inline">
+                {selectedUserBanks.length > 0 ? `Banks (${selectedUserBanks.length})` : 'Filter Banks'}
+              </span>
             </button>
           </div>
         }
@@ -273,19 +290,21 @@ export default function DashboardScreen({
                   className="self-start sm:self-auto flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#00D1FF]/10 hover:bg-[#00D1FF]/20 border border-[#00D1FF]/30 text-[#00D1FF] text-xs font-bold transition-colors"
                 >
                   <Filter size={13} />
-                  <span>Filter Banks ({selectedBanks.length})</span>
+                  <span>
+                    {selectedUserBanks.length > 0 ? `Filter Banks (${selectedUserBanks.length})` : 'Filter Banks'}
+                  </span>
                 </button>
               </div>
 
               {/* Active Bank Tags Pill Carousel */}
               <div className="flex flex-wrap gap-1.5 mb-5">
-                {selectedBanks.map(b => (
+                {displaySelectedTags.map(tag => (
                   <span 
-                    key={b}
+                    key={tag}
                     className="px-2.5 py-1 rounded-lg bg-[#0D121D] border border-[#1E2635] text-[11px] text-[#8E99AE] font-medium flex items-center gap-1.5"
                   >
                     <span className="w-1.5 h-1.5 rounded-full bg-[#00D1FF]" />
-                    <span>{b} (ELA_TRADING)</span>
+                    <span>{tag}</span>
                   </span>
                 ))}
               </div>
@@ -555,7 +574,7 @@ export default function DashboardScreen({
                       <span className="text-[10px] text-[#8E99AE]">CENET #1 & LOOP #1</span>
                     </div>
                   </div>
-                  <span className="text-xs font-bold text-[#00D1FF]">2 Online</span>
+                  <span className="text-xs font-bold text-[#00D1FF]">{posDevices.length} Online</span>
                 </div>
 
                 <div className="p-3 rounded-xl bg-[#0D121D] border border-[#1E2635] flex items-center justify-between">

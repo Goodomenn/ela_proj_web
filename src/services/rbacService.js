@@ -51,7 +51,7 @@ export const AppPermissions = {
   myTransactions: 'my_transactions',
 
   all: [
-    'dashboard', 'pos', 'transactions', 'audit_hub', 'alerts', 'approvals', 'fbHub',
+    'dashboard', 'pos', 'transactions', 'audit_hub', 'alerts', 'approvals', 'fb_hub',
     'sales_cenet', 'sales_loop',
     'purchase.view', 'purchase.edit', 'purchase.enter_log',
     'goods_receiving', 'inventory', 'messages', 'reports',

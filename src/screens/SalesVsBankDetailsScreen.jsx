@@ -1,53 +1,59 @@
 import React, { useState, useEffect } from 'react';
 import { 
-  ChevronLeft, 
   Calendar, 
-  ArrowDownLeft, 
-  ShoppingBag, 
-  CheckCircle2, 
-  AlertTriangle,
   Scale
 } from 'lucide-react';
 import FintechHeader from '../components/FintechHeader';
-import { FintechCard, FintechBadge } from '../components/FintechCard';
+import { FintechBadge } from '../components/FintechCard';
 import { 
   subscribeToSalesEntries, 
   subscribeToTransactions, 
+  subscribeToReconciliationSettings,
+  doesTxMatchSelectedUserBanks,
   formatETB 
 } from '../services/firebaseClient';
 
 export default function SalesVsBankDetailsScreen({ onBack }) {
   const [sales, setSales] = useState([]);
   const [transactions, setTransactions] = useState([]);
+  const [selectedUserBanks, setSelectedUserBanks] = useState([]);
 
   useEffect(() => {
     const unsubS = subscribeToSalesEntries('ALL', setSales);
     const unsubT = subscribeToTransactions(setTransactions);
+    const unsubR = subscribeToReconciliationSettings((cfg) => setSelectedUserBanks(cfg.selectedUserBanks || []));
     return () => {
       unsubS();
       unsubT();
+      unsubR();
     };
   }, []);
 
-  // Map by day
+  // Map by day (Current Month CENET Sales vs Filtered Bank Inbound matching AnalyticsService)
+  const now = new Date();
+  const currentMonth = now.getMonth();
+  const currentYear = now.getFullYear();
   const dailyMap = {};
 
   sales.forEach(s => {
+    if (!(s.systemType || '').toUpperCase().includes('CENET')) return;
     const dStr = (s.recordDate || s.date || '').split('T')[0];
-    if (dStr) {
-      if (!dailyMap[dStr]) dailyMap[dStr] = { date: dStr, posSales: 0, bankInbound: 0 };
-      dailyMap[dStr].posSales += Number(s.totalSales || 0);
-    }
+    if (!dStr) return;
+    const dObj = new Date(dStr);
+    if (dObj.getMonth() !== currentMonth || dObj.getFullYear() !== currentYear) return;
+    if (!dailyMap[dStr]) dailyMap[dStr] = { date: dStr, posSales: 0, bankInbound: 0 };
+    dailyMap[dStr].posSales += Number(s.totalSales || 0);
   });
 
   transactions.forEach(t => {
-    if (t.isIncome !== false) {
-      const dStr = (t.timestamp || '').split('T')[0];
-      if (dStr) {
-        if (!dailyMap[dStr]) dailyMap[dStr] = { date: dStr, posSales: 0, bankInbound: 0 };
-        dailyMap[dStr].bankInbound += Number(t.amount || 0);
-      }
-    }
+    if (t.isIncome === false) return;
+    if (!doesTxMatchSelectedUserBanks(t, selectedUserBanks)) return;
+    const dStr = (t.timestamp || '').split('T')[0];
+    if (!dStr) return;
+    const dObj = new Date(dStr);
+    if (dObj.getMonth() !== currentMonth || dObj.getFullYear() !== currentYear) return;
+    if (!dailyMap[dStr]) dailyMap[dStr] = { date: dStr, posSales: 0, bankInbound: 0 };
+    dailyMap[dStr].bankInbound += Number(t.amount || 0);
   });
 
   const days = Object.values(dailyMap).sort((a, b) => new Date(b.date) - new Date(a.date));
@@ -56,7 +62,7 @@ export default function SalesVsBankDetailsScreen({ onBack }) {
     <div className="flex-1 flex flex-col min-h-screen">
       <FintechHeader
         title="Daily Reconciliation Breakdown"
-        subtitle="POS REGISTER SALES VS BANK INBOUND TRANSFERS"
+        subtitle="CENET POS SALES VS FILTERED BANK INBOUND TRANSFERS"
         category="Reconciliation Analytics"
         showBackButton={true}
         showMenu={false}
@@ -73,9 +79,11 @@ export default function SalesVsBankDetailsScreen({ onBack }) {
                 Daily Comparative Liquidity
               </span>
             </div>
-            <h2 className="text-xl font-black text-white">Daily POS Revenue vs Inbound Bank Deposits</h2>
+            <h2 className="text-xl font-black text-white">Daily CENET Revenue vs Inbound Bank Deposits</h2>
             <p className="text-xs text-[#8E99AE] mt-0.5 max-w-xl">
-              Cross-reconciliation between daily physical/electronic POS register takings and verified bank SMS confirmations.
+              {selectedUserBanks.length > 0
+                ? `Filtered by ${selectedUserBanks.length} selected user-bank account(s) from Firestore reconciliation settings.`
+                : 'Cross-reconciliation across all bank accounts for the current month.'}
             </p>
           </div>
 
@@ -90,7 +98,7 @@ export default function SalesVsBankDetailsScreen({ onBack }) {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
           {days.length === 0 ? (
             <div className="col-span-full p-12 text-center bg-[#161C28]/50 border border-[#1E2635] rounded-2xl">
-              <p className="text-sm text-[#8E99AE]">No daily reconciliation data recorded yet in Firestore.</p>
+              <p className="text-sm text-[#8E99AE]">No daily reconciliation data recorded for this month in Firestore.</p>
             </div>
           ) : (
             days.map(d => {
@@ -113,7 +121,7 @@ export default function SalesVsBankDetailsScreen({ onBack }) {
 
                   <div className="grid grid-cols-3 gap-2 py-3 border-b border-[#1E2635] text-xs">
                     <div className="p-2 rounded-lg bg-[#0D121D] border border-[#1E2635]">
-                      <span className="text-[10px] text-[#8E99AE] uppercase font-bold block">POS Sales</span>
+                      <span className="text-[10px] text-[#8E99AE] uppercase font-bold block">CENET POS</span>
                       <span className="text-white font-bold mt-0.5 block">{formatETB(d.posSales, 0)}</span>
                     </div>
                     <div className="p-2 rounded-lg bg-[#0D121D] border border-[#1E2635]">

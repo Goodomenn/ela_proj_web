@@ -14,6 +14,7 @@ import {
   UserCheck
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { AppPermissions } from '../services/rbacService';
 
 export default function FintechDrawer({
   isOpen,
@@ -24,9 +25,20 @@ export default function FintechDrawer({
   onOpenReprocess,
   onOpenRawMessages
 }) {
-  const { user, logout } = useAuth();
+  const { user, logout, hasPermission, hasAnyPermission, isAdmin } = useAuth();
   const username = user?.username || 'dani';
   const roleLabel = (user?.roleLabel || user?.role || 'MANAGER').toUpperCase();
+
+  const canDashboard = isAdmin || hasPermission(AppPermissions.dashboard);
+  const canAudit = isAdmin || hasAnyPermission([
+    AppPermissions.auditHub, AppPermissions.reports, AppPermissions.expenseReports,
+    AppPermissions.cashierReports, AppPermissions.goodsReceiving, AppPermissions.purchaseView
+  ]);
+  const canTransactions = isAdmin || hasAnyPermission([
+    AppPermissions.transactions, 'transaction_history', AppPermissions.myTransactions
+  ]);
+  const canReprocess = isAdmin || hasAnyPermission([AppPermissions.auditHub, AppPermissions.transactions]);
+  const canMessages = isAdmin || hasAnyPermission([AppPermissions.messages, AppPermissions.alerts, AppPermissions.transactions]);
 
   if (!isOpen) return null;
 
@@ -67,21 +79,27 @@ export default function FintechDrawer({
 
         {/* Scrollable Navigation Options */}
         <div className="flex-1 overflow-y-auto py-3 px-3 space-y-1">
-          <DrawerTile 
-            icon={LayoutDashboard} 
-            label="DASHBOARD" 
-            onClick={() => { onClose(); onNavigate('home'); }} 
-          />
-          <DrawerTile 
-            icon={BarChart2} 
-            label="STATISTICS" 
-            onClick={() => { onClose(); onNavigate('audit'); }} 
-          />
-          <DrawerTile 
-            icon={History} 
-            label="HISTORY" 
-            onClick={() => { onClose(); onNavigate('transactions'); }} 
-          />
+          {canDashboard && (
+            <DrawerTile 
+              icon={LayoutDashboard} 
+              label="DASHBOARD" 
+              onClick={() => { onClose(); onNavigate('home'); }} 
+            />
+          )}
+          {canAudit && (
+            <DrawerTile 
+              icon={BarChart2} 
+              label="STATISTICS" 
+              onClick={() => { onClose(); onNavigate('audit'); }} 
+            />
+          )}
+          {canTransactions && (
+            <DrawerTile 
+              icon={History} 
+              label="HISTORY" 
+              onClick={() => { onClose(); onNavigate('transactions'); }} 
+            />
+          )}
 
           <div className="pt-3 pb-1 px-3">
             <div className="h-px bg-[#1E2635] mb-3" />
@@ -109,25 +127,33 @@ export default function FintechDrawer({
             onClick={() => { onClose(); logout(); }} 
           />
 
-          <div className="pt-3 pb-1 px-3">
-            <div className="h-px bg-[#1E2635] mb-3" />
-            <span className="text-[10px] font-bold text-[#8E99AE] tracking-widest uppercase">
-              Data & Transactions
-            </span>
-          </div>
+          {(canReprocess || canMessages) && (
+            <>
+              <div className="pt-3 pb-1 px-3">
+                <div className="h-px bg-[#1E2635] mb-3" />
+                <span className="text-[10px] font-bold text-[#8E99AE] tracking-widest uppercase">
+                  Data & Transactions
+                </span>
+              </div>
 
-          <DrawerTile 
-            icon={Zap} 
-            label="REPROCESS BANK DATA" 
-            color="#FFB800"
-            onClick={() => { onClose(); onOpenReprocess(); }} 
-          />
-          <DrawerTile 
-            icon={MailCheck} 
-            label="RAW BANK MESSAGES" 
-            color="#339AF0"
-            onClick={() => { onClose(); onOpenRawMessages(); }} 
-          />
+              {canReprocess && (
+                <DrawerTile 
+                  icon={Zap} 
+                  label="REPROCESS BANK DATA" 
+                  color="#FFB800"
+                  onClick={() => { onClose(); onOpenReprocess(); }} 
+                />
+              )}
+              {canMessages && (
+                <DrawerTile 
+                  icon={MailCheck} 
+                  label="RAW BANK MESSAGES" 
+                  color="#339AF0"
+                  onClick={() => { onClose(); onOpenRawMessages(); }} 
+                />
+              )}
+            </>
+          )}
 
           <div className="pt-3 pb-1 px-3">
             <div className="h-px bg-[#1E2635] mb-3" />

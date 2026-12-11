@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { X, AlertTriangle, Trash2 } from 'lucide-react';
-import { db, collection, getDocs, deleteDoc, doc } from '../services/firebaseClient';
+import { clearAllSalesAndSummaryData } from '../services/firebaseClient';
 
 export default function ClearDataModal({ isOpen, onClose }) {
   const [clearing, setClearing] = useState(false);
@@ -10,12 +10,8 @@ export default function ClearDataModal({ isOpen, onClose }) {
   const handleClear = async () => {
     setClearing(true);
     try {
-      if (db) {
-        const snap = await getDocs(collection(db, 'sales_entries'));
-        const promises = snap.docs.map(d => deleteDoc(doc(db, 'sales_entries', d.id)));
-        await Promise.all(promises);
-      }
-      alert('All sales entries cleared successfully.');
+      await clearAllSalesAndSummaryData();
+      alert('All sales entries and daily summaries cleared successfully.');
       onClose();
     } catch (err) {
       alert('Error clearing data: ' + err.message);
@@ -38,7 +34,7 @@ export default function ClearDataModal({ isOpen, onClose }) {
         </div>
 
         <p className="text-xs text-[#8E99AE] leading-relaxed">
-          This will permanently delete all uploaded sales entries and item breakdown records from Firestore cloud database. This action is restricted and <strong className="text-[#FF4D4D]">cannot be undone</strong>.
+          This will permanently delete all uploaded sales entries and daily breakdown summary records from Firestore (<code className="text-white">sales_entries</code> & <code className="text-white">daily_summary</code>). This action is restricted and <strong className="text-[#FF4D4D]">cannot be undone</strong>.
         </p>
 
         <div className="flex justify-end gap-2 pt-3 border-t border-[#1E2635]">

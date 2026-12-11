@@ -26,7 +26,7 @@ import ExpenseEntryModal from './screens/ExpenseEntryModal';
 import CashierEntryModal from './screens/CashierEntryModal';
 import PurchaseEntryModal from './screens/PurchaseEntryModal';
 import GoodsReceivingModal from './screens/GoodsReceivingModal';
-import FilterBanksModal, { ALL_BANKS } from './screens/FilterBanksModal';
+import FilterBanksModal from './screens/FilterBanksModal';
 import ClearDataModal from './screens/ClearDataModal';
 import ChangePasswordModal from './screens/ChangePasswordModal';
 import SmsForwardingModal from './screens/SmsForwardingModal';
@@ -58,15 +58,6 @@ function AppContent() {
 
   // Modals State
   const [modalOpen, setModalOpen] = useState(null); // 'pos_ingestion', 'record_cash', etc.
-
-  // Bank Filter State
-  const [selectedBanks, setSelectedBanks] = useState(ALL_BANKS);
-
-  const toggleBank = (bank) => {
-    setSelectedBanks(prev => 
-      prev.includes(bank) ? prev.filter(b => b !== bank) : [...prev, bank]
-    );
-  };
 
   if (!user) {
     return <LoginScreen />;
@@ -166,6 +157,7 @@ function AppContent() {
             onOpenExpenseEntry={() => setModalOpen('expense_entry')}
             onOpenDailyExpenseReport={() => setActiveSubScreen('expense_history')}
             onOpenPurchaseEntry={() => setModalOpen('purchase_entry')}
+            onOpenPurchaseReports={() => setActiveSubScreen('purchase_reports')}
             onOpenGoodsReceiving={() => setModalOpen('goods_receiving')}
             onOpenDailyReceivingReport={() => setActiveSubScreen('receiving_history')}
             onOpenManualSalesEntry={() => setModalOpen('cashier_entry')}
@@ -257,8 +249,6 @@ function AppContent() {
       <FilterBanksModal
         isOpen={modalOpen === 'filter_banks'}
         onClose={() => setModalOpen(null)}
-        selectedBanks={selectedBanks}
-        onToggleBank={toggleBank}
       />
       <ClearDataModal
         isOpen={modalOpen === 'clear_data'}

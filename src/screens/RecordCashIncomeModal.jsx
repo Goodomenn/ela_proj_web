@@ -1,37 +1,42 @@
 import React, { useState } from 'react';
-import { X, Banknote, CheckCircle2 } from 'lucide-react';
-import { db, collection, addDoc, formatETB } from '../services/firebaseClient';
+import { X, Banknote, Calendar } from 'lucide-react';
+import { recordCashIncome, formatETB } from '../services/firebaseClient';
 import { useAuth } from '../context/AuthContext';
 
 export default function RecordCashIncomeModal({ isOpen, onClose }) {
   const { user } = useAuth();
   const [amount, setAmount] = useState('');
-  const [sender, setSender] = useState('');
+  const [sender, setSender] = useState('Customer');
   const [notes, setNotes] = useState('');
+  const [date, setDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [saving, setSaving] = useState(false);
 
   if (!isOpen) return null;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!amount) return;
+    const amt = parseFloat(String(amount).replace(/,/g, '').trim()) || 0;
+    if (amt <= 0) {
+      alert('Please enter an amount greater than 0');
+      return;
+    }
     setSaving(true);
 
     try {
-      if (db) {
-        await addDoc(collection(db, 'transactions'), {
-          bankName: 'Cash',
-          amount: parseFloat(amount) || 0,
-          isIncome: true,
-          sender: sender || 'Cashier Counter',
-          receiver: 'Drawer Vault',
-          referenceCode: `CASH_${Date.now()}`,
-          timestamp: new Date().toISOString(),
-          forwarderUsername: user?.username || 'dani',
-          isReconciled: true,
-          notes: notes
-        });
-      }
+      const now = new Date();
+      const [y, m, d] = date.split('-').map(Number);
+      const txDate = new Date(y, m - 1, d, now.getHours(), now.getMinutes(), now.getSeconds());
+
+      await recordCashIncome({
+        username: user?.username || 'dani',
+        amount: amt,
+        dateTime: txDate,
+        receivedFrom: sender.trim() || 'Customer',
+        remark: notes.trim()
+      });
+
+      setAmount('');
+      setNotes('');
       onClose();
     } catch (err) {
       alert('Error recording cash income: ' + err.message);
@@ -53,9 +58,13 @@ export default function RecordCashIncomeModal({ isOpen, onClose }) {
           </button>
         </div>
 
+        <p className="text-[11px] text-[#8E99AE]">
+          Record physical cash collected. Saved under the <strong className="text-white">"Cash"</strong> channel with updated running vault balance.
+        </p>
+
         <form onSubmit={handleSubmit} className="space-y-3 text-xs">
           <div>
-            <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1">Cash Amount (ETB)</label>
+            <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1">Cash Amount (ETB)*</label>
             <input
               type="number"
               step="any"
@@ -67,23 +76,38 @@ export default function RecordCashIncomeModal({ isOpen, onClose }) {
             />
           </div>
 
-          <div>
-            <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1">Source / Payer Name</label>
-            <input
-              type="text"
-              value={sender}
-              onChange={(e) => setSender(e.target.value)}
-              placeholder="e.g. Counter Cashier, Direct Guest"
-              className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
-            />
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1">Received From</label>
+              <input
+                type="text"
+                value={sender}
+                onChange={(e) => setSender(e.target.value)}
+                placeholder="Customer, Branch, Client"
+                className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
+              />
+            </div>
+
+            <div>
+              <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1">Date</label>
+              <div className="relative">
+                <input
+                  type="date"
+                  value={date}
+                  onChange={(e) => setDate(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
+                  required
+                />
+              </div>
+            </div>
           </div>
 
           <div>
-            <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1">Notes / Reason</label>
+            <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1">Remark / Purpose (Optional)</label>
             <textarea
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="Additional receipt or drawer note..."
+              placeholder="e.g. Daily cash intake, counter sales"
               rows={2}
               className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
             />
@@ -102,7 +126,7 @@ export default function RecordCashIncomeModal({ isOpen, onClose }) {
               disabled={saving}
               className="px-5 py-2 rounded-xl bg-[#00FF94] text-[#0D121D] text-xs font-bold hover:bg-[#00FF94]/90"
             >
-              {saving ? 'Recording...' : 'Record Cash'}
+              {saving ? 'Saving...' : 'Save Cash Income'}
             </button>
           </div>
         </form>

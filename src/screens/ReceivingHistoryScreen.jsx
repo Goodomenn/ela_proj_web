@@ -1,16 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  ChevronLeft, 
-  Package, 
-  CheckCircle, 
-  XCircle, 
-  Clock, 
-  Calendar,
-  Plus,
-  PackageCheck
-} from 'lucide-react';
+import { Package, Calendar, Plus, PackageCheck, CheckCircle2, XCircle } from 'lucide-react';
 import FintechHeader from '../components/FintechHeader';
-import { FintechCard, FintechBadge } from '../components/FintechCard';
+import { FintechBadge } from '../components/FintechCard';
 import { subscribeToPurchases, formatETB } from '../services/firebaseClient';
 
 export default function ReceivingHistoryScreen({ onBack, onOpenGoodsReceiving }) {
@@ -22,20 +13,21 @@ export default function ReceivingHistoryScreen({ onBack, onOpenGoodsReceiving })
     return () => unsub();
   }, []);
 
-  // Collect all items across purchases
   const allItems = [];
   purchases.forEach(p => {
     if (Array.isArray(p.items)) {
       p.items.forEach(it => {
-        allItems.push({ ...it, purchaseId: p.id, date: p.purchaseDate });
+        allItems.push({ ...it, purchaseId: p.id, date: it.receivedAt || it.updatedAt || p.purchaseDate });
       });
     }
   });
 
-  const filteredItems = allItems.filter(it => {
-    if (filter === 'ALL') return true;
-    return (it.receivingStatus || 'PENDING') === filter;
-  });
+  const filteredItems = allItems
+    .filter(it => {
+      if (filter === 'ALL') return true;
+      return (it.receivingStatus || 'PENDING') === filter;
+    })
+    .sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
 
   return (
     <div className="flex-1 flex flex-col min-h-screen">
@@ -58,7 +50,6 @@ export default function ReceivingHistoryScreen({ onBack, onOpenGoodsReceiving })
       />
 
       <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
-        {/* Header Summary */}
         <div className="p-6 rounded-2xl bg-[#161C28] border border-[#1E2635] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div className="flex items-center gap-2 mb-1">
@@ -69,11 +60,10 @@ export default function ReceivingHistoryScreen({ onBack, onOpenGoodsReceiving })
             </div>
             <h2 className="text-xl font-black text-white">Vendor Goods Receiving & Inspection Log</h2>
             <p className="text-xs text-[#8E99AE] mt-0.5">
-              Comprehensive audit trail of supplier shipments, verified quantities, and rejection notes.
+              Comprehensive audit trail of supplier shipments, verified quantities, and rejection reasons.
             </p>
           </div>
 
-          {/* Filter Pills */}
           <div className="flex flex-wrap gap-1.5 bg-[#0D121D] p-1 rounded-xl border border-[#1E2635]">
             {['ALL', 'CONFIRMED', 'DENIED', 'PENDING'].map(f => (
               <button
@@ -91,7 +81,6 @@ export default function ReceivingHistoryScreen({ onBack, onOpenGoodsReceiving })
           </div>
         </div>
 
-        {/* Web Grid */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
           {filteredItems.length === 0 ? (
             <div className="col-span-full p-12 text-center bg-[#161C28]/50 border border-[#1E2635] rounded-2xl">
@@ -102,12 +91,19 @@ export default function ReceivingHistoryScreen({ onBack, onOpenGoodsReceiving })
               const status = item.receivingStatus || 'PENDING';
               const isConfirmed = status === 'CONFIRMED';
               const isDenied = status === 'DENIED';
+              const reason = item.denialReason || item.deniedReason;
 
               return (
-                <div key={idx} className="p-5 bg-[#161C28] border border-[#1E2635] rounded-2xl space-y-3 hover:border-[#00D1FF]/40 transition-colors">
+                <div key={item.id || idx} className="p-5 bg-[#161C28] border border-[#1E2635] rounded-2xl space-y-3 hover:border-[#00D1FF]/40 transition-colors">
                   <div className="flex items-center justify-between pb-3 border-b border-[#1E2635]">
                     <div className="flex items-center gap-2">
-                      <Package size={16} className="text-[#00D1FF]" />
+                      {isConfirmed ? (
+                        <CheckCircle2 size={16} className="text-[#00FF94]" />
+                      ) : isDenied ? (
+                        <XCircle size={16} className="text-[#FF4D4D]" />
+                      ) : (
+                        <Package size={16} className="text-[#00D1FF]" />
+                      )}
                       <span className="text-xs font-bold text-white truncate max-w-[170px]">
                         {item.productName || 'Inventory Item'}
                       </span>
@@ -122,15 +118,15 @@ export default function ReceivingHistoryScreen({ onBack, onOpenGoodsReceiving })
                   <div className="grid grid-cols-3 gap-2 py-2 border-b border-[#1E2635] text-xs">
                     <div className="p-2 rounded-lg bg-[#0D121D] border border-[#1E2635]">
                       <span className="text-[10px] text-[#8E99AE] uppercase font-bold block">Ordered</span>
-                      <span className="text-white font-bold">{item.orderedQuantity || item.quantity || 0}</span>
+                      <span className="text-white font-bold">{item.quantity || item.orderedQuantity || 0}</span>
                     </div>
                     <div className="p-2 rounded-lg bg-[#0D121D] border border-[#1E2635]">
-                      <span className="text-[10px] text-[#8E99AE] uppercase font-bold block">Received</span>
-                      <span className="text-[#00FF94] font-bold">{item.receivedQuantity || 0}</span>
+                      <span className="text-[10px] text-[#8E99AE] uppercase font-bold block">Unit Cost</span>
+                      <span className="text-[#00D1FF] font-bold">{formatETB(item.costPerItem || 0, 0)}</span>
                     </div>
                     <div className="p-2 rounded-lg bg-[#0D121D] border border-[#1E2635]">
                       <span className="text-[10px] text-[#8E99AE] uppercase font-bold block">Total</span>
-                      <span className="text-white font-bold">{formatETB(item.totalPrice || 0, 0)}</span>
+                      <span className="text-white font-bold">{formatETB(item.totalCost || item.totalPrice || 0, 0)}</span>
                     </div>
                   </div>
 
@@ -139,12 +135,12 @@ export default function ReceivingHistoryScreen({ onBack, onOpenGoodsReceiving })
                       <Calendar size={12} className="text-[#00D1FF]" />
                       <span>{item.date ? new Date(item.date).toLocaleDateString() : 'Recent'}</span>
                     </div>
-                    <span>By: {item.receivedBy || 'Receiver'}</span>
+                    <span>By: @{item.receivedBy || 'Pending'}</span>
                   </div>
 
-                  {item.denialReason && (
+                  {reason && (
                     <div className="p-2 rounded-lg bg-[#FF4D4D]/10 border border-[#FF4D4D]/30 text-xs text-[#FF4D4D]">
-                      Reason: {item.denialReason}
+                      Reason: {reason}
                     </div>
                   )}
                 </div>

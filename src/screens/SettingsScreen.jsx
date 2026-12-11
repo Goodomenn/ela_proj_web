@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Radio, 
   Printer, 
@@ -12,16 +12,20 @@ import {
   Trash2, 
   LogOut,
   ChevronRight,
-  AlertTriangle,
-  Check,
-  Cpu,
-  Layers,
-  Key
+  AlertTriangle
 } from 'lucide-react';
 import FintechHeader from '../components/FintechHeader';
-import { FintechCard, SectionHeader, FintechBadge } from '../components/FintechCard';
+import { FintechBadge } from '../components/FintechCard';
 import { useAuth } from '../context/AuthContext';
 import { AppPermissions } from '../services/rbacService';
+import { 
+  db, 
+  doc, 
+  getDoc, 
+  setDoc, 
+  subscribeToTransferBanks, 
+  subscribeToPosDevices 
+} from '../services/firebaseClient';
 
 export default function SettingsScreen({
   onMenuClick,
@@ -33,11 +37,11 @@ export default function SettingsScreen({
   onOpenReprocess,
   onOpenClearData
 }) {
-  const { user, logout, hasPermission, isAdmin } = useAuth();
+  const { user, setUser, logout, hasPermission, isAdmin } = useAuth();
   const canRbac = isAdmin || hasPermission(AppPermissions.rbacView);
   const canApprovals = isAdmin || hasPermission(AppPermissions.approvals);
   const canManageBanks = isAdmin || hasPermission(AppPermissions.transactions);
-  const canReprocess = isAdmin || hasPermission(AppPermissions.auditHub);
+  const canReprocess = isAdmin || hasPermission(AppPermissions.auditHub) || hasPermission(AppPermissions.transactions);
   const canErase = isAdmin || hasPermission(AppPermissions.settingsEraseData);
 
   const [forwardingEnabled, setForwardingEnabled] = useState(true);
@@ -45,24 +49,72 @@ export default function SettingsScreen({
   const [newSenderId, setNewSenderId] = useState('');
   const [showAddId, setShowAddId] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [transferBanksCount, setTransferBanksCount] = useState(0);
+  const [posDevicesCount, setPosDevicesCount] = useState(0);
 
-  const handleRefreshTelemetry = () => {
-    setIsRefreshing(true);
-    setTimeout(() => setIsRefreshing(false), 800);
+  const loadUserSmsConfig = async () => {
+    if (!db || !user?.uid) return;
+    try {
+      const snap = await getDoc(doc(db, 'users', user.uid));
+      if (snap.exists()) {
+        const d = snap.data() || {};
+        if (Array.isArray(d.banks)) setSenderIds(d.banks);
+        if (d.smsForwardingEnabled !== undefined) setForwardingEnabled(!!d.smsForwardingEnabled);
+      }
+    } catch (_) {}
   };
 
-  const handleAddSenderId = () => {
+  useEffect(() => {
+    loadUserSmsConfig();
+    const unsubB = subscribeToTransferBanks((list) => setTransferBanksCount(list.length));
+    const unsubP = subscribeToPosDevices((list) => setPosDevicesCount(list.length));
+    return () => {
+      unsubB();
+      unsubP();
+    };
+  }, [user?.uid]);
+
+  const persistUserBanks = async (nextIds, nextEnabled = forwardingEnabled) => {
+    if (!db || !user?.uid) return;
+    try {
+      await setDoc(doc(db, 'users', user.uid), {
+        banks: nextIds,
+        smsForwardingEnabled: nextEnabled
+      }, { merge: true });
+      setUser(prev => prev ? ({ ...prev, banks: nextIds }) : prev);
+    } catch (err) {
+      console.warn('Error syncing SMS banks:', err.message);
+    }
+  };
+
+  const handleRefreshTelemetry = async () => {
+    setIsRefreshing(true);
+    await loadUserSmsConfig();
+    setTimeout(() => setIsRefreshing(false), 500);
+  };
+
+  const handleToggleForwarding = async () => {
+    const next = !forwardingEnabled;
+    setForwardingEnabled(next);
+    await persistUserBanks(senderIds, next);
+  };
+
+  const handleAddSenderId = async () => {
     if (!newSenderId.trim()) return;
     const clean = newSenderId.trim().toUpperCase();
     if (!senderIds.includes(clean)) {
-      setSenderIds([...senderIds, clean]);
+      const next = [...senderIds, clean];
+      setSenderIds(next);
+      await persistUserBanks(next);
     }
     setNewSenderId('');
     setShowAddId(false);
   };
 
-  const handleRemoveSenderId = (idToRemove) => {
-    setSenderIds(senderIds.filter(id => id !== idToRemove));
+  const handleRemoveSenderId = async (idToRemove) => {
+    const next = senderIds.filter(id => id !== idToRemove);
+    setSenderIds(next);
+    await persistUserBanks(next);
   };
 
   return (
@@ -121,7 +173,7 @@ export default function SettingsScreen({
                   <h3 className="text-xs font-bold text-white uppercase tracking-wider">Hardware Configuration</h3>
                 </div>
                 <span className="text-[10px] font-bold text-[#00FF94] bg-[#00FF94]/10 px-2 py-0.5 rounded border border-[#00FF94]/30">
-                  2 POS LINKED
+                  {posDevicesCount} POS LINKED
                 </span>
               </div>
 
@@ -164,7 +216,7 @@ export default function SettingsScreen({
                 </div>
 
                 <button
-                  onClick={() => setForwardingEnabled(!forwardingEnabled)}
+                  onClick={handleToggleForwarding}
                   className={`w-12 h-6 rounded-full transition-colors relative flex items-center px-0.5 ${
                     forwardingEnabled ? 'bg-[#00D1FF]' : 'bg-[#1E2635]'
                   }`}
@@ -311,7 +363,7 @@ export default function SettingsScreen({
                       <div className="w-9 h-9 rounded-lg bg-[#00D1FF]/10 text-[#00D1FF] flex items-center justify-center">
                         <Building2 size={18} />
                       </div>
-                      <FintechBadge label="4 Active" color="#00D1FF" />
+                      <FintechBadge label={`${transferBanksCount} Active`} color="#00D1FF" />
                     </div>
                     <h4 className="text-xs font-bold text-white group-hover:text-[#00D1FF] transition-colors">
                       Manage Transfer Banks

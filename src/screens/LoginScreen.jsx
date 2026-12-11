@@ -1,23 +1,24 @@
 import React, { useState } from 'react';
 import { 
-  Wallet, 
   AlertCircle, 
   Lock, 
   User, 
   ArrowRight,
-  ShieldCheck,
   Radio,
-  Calculator,
-  CheckCircle2
+  CheckCircle2,
+  UserPlus
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
 export default function LoginScreen({ onLoginSuccess }) {
-  const { login } = useAuth();
+  const { login, register } = useAuth();
+  const [isRegisterMode, setIsRegisterMode] = useState(false);
   const [username, setUsername] = useState('dani');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const [successMsg, setSuccessMsg] = useState(null);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -25,14 +26,43 @@ export default function LoginScreen({ onLoginSuccess }) {
 
     setLoading(true);
     setError(null);
+    setSuccessMsg(null);
 
     try {
-      await login(username, password);
-      if (onLoginSuccess) onLoginSuccess();
+      if (isRegisterMode) {
+        if (password !== confirmPassword) {
+          throw new Error('Passwords do not match');
+        }
+        const status = await register(username, password);
+        if (status === 'approved') {
+          setSuccessMsg('Admin account registered and approved automatically! You can now sign in.');
+        } else {
+          setSuccessMsg('Registration successful! Please wait for admin approval before signing in.');
+        }
+        setPassword('');
+        setConfirmPassword('');
+      } else {
+        await login(username, password);
+        if (onLoginSuccess) onLoginSuccess();
+      }
     } catch (err) {
-      setError(err.message || 'Login failed');
+      setError(err.message || (isRegisterMode ? 'Registration failed' : 'Login failed'));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const toggleMode = () => {
+    setIsRegisterMode(prev => !prev);
+    setError(null);
+    setSuccessMsg(null);
+    if (!isRegisterMode) {
+      setUsername('');
+      setPassword('');
+      setConfirmPassword('');
+    } else {
+      setUsername('dani');
+      setPassword('');
     }
   };
 
@@ -96,22 +126,25 @@ export default function LoginScreen({ onLoginSuccess }) {
           </div>
         </div>
 
-        {/* Right Side: Login Form */}
+        {/* Right Side: Login / Register Form */}
         <div className="md:col-span-7 p-6 sm:p-10 flex flex-col justify-center bg-[#161C28]">
           <div className="max-w-md w-full mx-auto space-y-6">
-            <div>
-              <span className="text-[10px] font-bold text-[#00D1FF] tracking-[0.2em] uppercase">
-                AUTHENTICATED ACCESS
-              </span>
-              <h2 className="text-2xl font-black text-white mt-1">
-                Sign in to Terminal
-              </h2>
-              <p className="text-xs text-[#8E99AE] mt-0.5">
-                Enter your authorized credentials to access enterprise intelligence
-              </p>
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <span className="text-[10px] font-bold text-[#00D1FF] tracking-[0.2em] uppercase">
+                  {isRegisterMode ? 'USER ENROLLMENT' : 'AUTHENTICATED ACCESS'}
+                </span>
+                <h2 className="text-2xl font-black text-white mt-1">
+                  {isRegisterMode ? 'Create Account' : 'Sign in to Terminal'}
+                </h2>
+                <p className="text-xs text-[#8E99AE] mt-0.5">
+                  {isRegisterMode 
+                    ? 'Register a new staff account (requires admin approval)'
+                    : 'Enter your authorized credentials to access enterprise intelligence'}
+                </p>
+              </div>
             </div>
 
-            {/* Error notification */}
             {error && (
               <div className="p-3 rounded-xl bg-[#FF4D4D]/10 border border-[#FF4D4D]/30 flex items-center gap-2 text-xs text-[#FF4D4D]">
                 <AlertCircle size={16} className="shrink-0" />
@@ -119,7 +152,13 @@ export default function LoginScreen({ onLoginSuccess }) {
               </div>
             )}
 
-            {/* Form */}
+            {successMsg && (
+              <div className="p-3 rounded-xl bg-[#00FF94]/10 border border-[#00FF94]/30 flex items-center gap-2 text-xs text-[#00FF94]">
+                <CheckCircle2 size={16} className="shrink-0" />
+                <span>{successMsg}</span>
+              </div>
+            )}
+
             <form onSubmit={handleSubmit} className="space-y-4">
               <div>
                 <label className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block mb-1.5">
@@ -148,74 +187,110 @@ export default function LoginScreen({ onLoginSuccess }) {
                     type="password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter password"
+                    placeholder={isRegisterMode ? 'Minimum 4 characters' : 'Enter password'}
                     className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white text-xs focus:outline-none focus:border-[#00D1FF] transition-colors"
+                    required={isRegisterMode}
                   />
                 </div>
               </div>
+
+              {isRegisterMode && (
+                <div>
+                  <label className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block mb-1.5">
+                    Confirm Password
+                  </label>
+                  <div className="relative">
+                    <Lock size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#8E99AE]" />
+                    <input
+                      type="password"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter password"
+                      className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white text-xs focus:outline-none focus:border-[#00D1FF] transition-colors"
+                      required
+                    />
+                  </div>
+                </div>
+              )}
 
               <button
                 type="submit"
                 disabled={loading}
                 className="w-full py-3.5 rounded-xl bg-[#00D1FF] hover:bg-[#00D1FF]/90 text-[#0D121D] font-black text-xs flex items-center justify-center gap-2 tracking-wider uppercase transition-all shadow-xl shadow-[#00D1FF]/20 active:scale-[0.99]"
               >
-                <span>{loading ? 'Authenticating...' : 'Sign In to Terminal'}</span>
-                <ArrowRight size={15} />
+                {isRegisterMode ? <UserPlus size={15} /> : null}
+                <span>
+                  {loading
+                    ? (isRegisterMode ? 'Registering...' : 'Authenticating...')
+                    : (isRegisterMode ? 'Create Account' : 'Sign In to Terminal')}
+                </span>
+                {!isRegisterMode && <ArrowRight size={15} />}
               </button>
             </form>
 
-            {/* Quick Switch Profiles */}
-            <div className="pt-3 border-t border-[#1E2635]/60 space-y-2">
-              <span className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block">
-                Quick Select Live Accounts:
-              </span>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => { setUsername('dani'); setPassword('1234'); }}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
-                    username === 'dani'
-                      ? 'bg-[#00D1FF]/20 border-[#00D1FF]/60 text-[#00D1FF]'
-                      : 'bg-[#0D121D] border-[#1E2635] text-[#8E99AE] hover:text-white'
-                  }`}
-                >
-                  👑 dani (Root Admin)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setUsername('ela_trading'); setPassword('1234567'); }}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
-                    username === 'ela_trading'
-                      ? 'bg-[#00D1FF]/20 border-[#00D1FF]/60 text-[#00D1FF]'
-                      : 'bg-[#0D121D] border-[#1E2635] text-[#8E99AE] hover:text-white'
-                  }`}
-                >
-                  ⚡ ela_trading (Admin small)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setUsername('dann'); setPassword('12345'); }}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
-                    username === 'dann'
-                      ? 'bg-[#00D1FF]/20 border-[#00D1FF]/60 text-[#00D1FF]'
-                      : 'bg-[#0D121D] border-[#1E2635] text-[#8E99AE] hover:text-white'
-                  }`}
-                >
-                  💵 dann (Cashier)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setUsername('filly'); setPassword('1234'); }}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
-                    username === 'filly'
-                      ? 'bg-[#00D1FF]/20 border-[#00D1FF]/60 text-[#00D1FF]'
-                      : 'bg-[#0D121D] border-[#1E2635] text-[#8E99AE] hover:text-white'
-                  }`}
-                >
-                  📦 filly (Purchase)
-                </button>
-              </div>
+            <div className="flex items-center justify-between pt-2">
+              <button
+                type="button"
+                onClick={toggleMode}
+                className="text-xs font-bold text-[#00D1FF] hover:underline"
+              >
+                {isRegisterMode ? '← Already have an account? Sign In' : 'Need an account? Register Staff'}
+              </button>
             </div>
+
+            {!isRegisterMode && (
+              <div className="pt-3 border-t border-[#1E2635]/60 space-y-2">
+                <span className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-wider block">
+                  Quick Select Live Accounts:
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { setUsername('dani'); setPassword('1234'); }}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+                      username === 'dani'
+                        ? 'bg-[#00D1FF]/20 border-[#00D1FF]/60 text-[#00D1FF]'
+                        : 'bg-[#0D121D] border-[#1E2635] text-[#8E99AE] hover:text-white'
+                    }`}
+                  >
+                    👑 dani (Root Admin)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setUsername('ela_trading'); setPassword('1234567'); }}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+                      username === 'ela_trading'
+                        ? 'bg-[#00D1FF]/20 border-[#00D1FF]/60 text-[#00D1FF]'
+                        : 'bg-[#0D121D] border-[#1E2635] text-[#8E99AE] hover:text-white'
+                    }`}
+                  >
+                    ⚡ ela_trading (Admin small)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setUsername('dann'); setPassword('12345'); }}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+                      username === 'dann'
+                        ? 'bg-[#00D1FF]/20 border-[#00D1FF]/60 text-[#00D1FF]'
+                        : 'bg-[#0D121D] border-[#1E2635] text-[#8E99AE] hover:text-white'
+                    }`}
+                  >
+                    💵 dann (Cashier)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setUsername('filly'); setPassword('1234'); }}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+                      username === 'filly'
+                        ? 'bg-[#00D1FF]/20 border-[#00D1FF]/60 text-[#00D1FF]'
+                        : 'bg-[#0D121D] border-[#1E2635] text-[#8E99AE] hover:text-white'
+                    }`}
+                  >
+                    📦 filly (Purchase)
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>

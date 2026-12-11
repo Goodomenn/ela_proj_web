@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { db, collection, getDocs, query, where, doc, setDoc } from '../services/firebaseClient';
+import { db, collection, getDocs, query, where, doc, setDoc, serverTimestamp } from '../services/firebaseClient';
 import { AppPermissions, getEffectivePermissions, getUserRoleNames } from '../services/rbacService';
 
 export { AppPermissions };
@@ -186,6 +186,37 @@ export function AuthProvider({ children }) {
     }
   };
 
+  const register = async (username, password) => {
+    const clean = (username || '').trim();
+    if (!clean || clean.length < 2) throw new Error('Username must be at least 2 characters');
+    if (!password || password.length < 4) throw new Error('Password must be at least 4 characters');
+    if (!db) throw new Error('Database connection unavailable');
+
+    const existingSnap = await getDocs(query(collection(db, 'users'), where('username', '==', clean)));
+    if (!existingSnap.empty) {
+      throw new Error('Username already exists.');
+    }
+
+    const anySnap = await getDocs(collection(db, 'users'));
+    const isFirstUser = anySnap.empty;
+    const role = isFirstUser ? 'admin' : 'user';
+    const status = isFirstUser ? 'approved' : 'pending';
+
+    const newRef = doc(collection(db, 'users'));
+    await setDoc(newRef, {
+      uid: newRef.id,
+      username: clean,
+      password,
+      role,
+      status,
+      roleIds: [],
+      banks: ['Cash'],
+      createdAt: serverTimestamp()
+    });
+
+    return status;
+  };
+
   const logout = () => {
     setUser(null);
     setUserPermissions(new Set());
@@ -207,6 +238,7 @@ export function AuthProvider({ children }) {
         hasAnyPermission,
         refreshPermissions,
         login,
+        register,
         logout,
         resetToAdmin: () => setUser(DEFAULT_USER),
         loading

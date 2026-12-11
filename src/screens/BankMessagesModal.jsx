@@ -1,25 +1,64 @@
 import React, { useState, useEffect } from 'react';
-import { X, Mail, Search } from 'lucide-react';
-import { subscribeToTransactions } from '../services/firebaseClient';
+import { X, Mail } from 'lucide-react';
+import { subscribeToBankMessages, subscribeToTransactions } from '../services/firebaseClient';
 
 export default function BankMessagesModal({ isOpen, onClose }) {
+  const [bankMessages, setBankMessages] = useState([]);
   const [transactions, setTransactions] = useState([]);
   const [search, setSearch] = useState('');
 
   useEffect(() => {
     if (!isOpen) return;
-    const unsub = subscribeToTransactions(setTransactions);
-    return () => unsub();
+    const unsubMsgs = subscribeToBankMessages(setBankMessages);
+    const unsubTx = subscribeToTransactions(setTransactions);
+    return () => {
+      unsubMsgs();
+      unsubTx();
+    };
   }, [isOpen]);
 
   if (!isOpen) return null;
 
-  const messages = transactions.filter(t => t.rawMessage || t.sender);
+  // Prefer live `bank_messages` collection; merge raw SMS from `transactions` if unique
+  const seenBodies = new Set();
+  const combined = [];
 
-  const filtered = messages.filter(m => {
+  bankMessages.forEach(m => {
+    const body = (m.rawBody || '').trim();
+    if (body) seenBodies.add(body);
+    combined.push({
+      id: `msg_${m.id}`,
+      bankName: m.bankName || m.sender || 'Bank SMS',
+      forwardedBy: m.forwardedBy || 'device',
+      timestamp: m.timestamp,
+      rawText: body
+    });
+  });
+
+  transactions.forEach(t => {
+    const body = (t.rawMessage || '').trim();
+    if (body && !seenBodies.has(body)) {
+      seenBodies.add(body);
+      combined.push({
+        id: `tx_${t.id}`,
+        bankName: t.bankName || 'Bank SMS',
+        forwardedBy: t.forwardedBy || 'system',
+        timestamp: t.timestamp,
+        rawText: body
+      });
+    }
+  });
+
+  combined.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
+
+  const filtered = combined.filter(m => {
     if (!search.trim()) return true;
     const q = search.toLowerCase();
-    return (m.rawMessage || '').toLowerCase().includes(q) || (m.bankName || '').toLowerCase().includes(q);
+    return (
+      (m.rawText || '').toLowerCase().includes(q) ||
+      (m.bankName || '').toLowerCase().includes(q) ||
+      (m.forwardedBy || '').toLowerCase().includes(q)
+    );
   });
 
   return (
@@ -28,7 +67,10 @@ export default function BankMessagesModal({ isOpen, onClose }) {
         <div className="flex items-center justify-between pb-3 border-b border-[#1E2635]">
           <div className="flex items-center gap-2 text-[#339AF0]">
             <Mail size={18} />
-            <h3 className="text-sm font-bold text-white">Forwarded Bank Messages Feed</h3>
+            <div>
+              <h3 className="text-sm font-bold text-white">Forwarded Bank Messages Feed</h3>
+              <p className="text-[10px] text-[#8E99AE]">Live `bank_messages` & parsed SMS stream</p>
+            </div>
           </div>
           <button onClick={onClose} className="text-[#8E99AE] hover:text-white">
             <X size={18} />
@@ -39,7 +81,7 @@ export default function BankMessagesModal({ isOpen, onClose }) {
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Filter raw messages..."
+          placeholder="Filter by bank, forwarder, or SMS content..."
           className="w-full px-3 py-2 rounded-xl bg-[#0D121D] border border-[#1E2635] text-white text-xs focus:outline-none focus:border-[#339AF0]"
         />
 
@@ -50,13 +92,18 @@ export default function BankMessagesModal({ isOpen, onClose }) {
             filtered.map((m) => (
               <div key={m.id} className="p-3 rounded-xl bg-[#0D121D] border border-[#1E2635] space-y-1.5 text-xs">
                 <div className="flex justify-between items-center">
-                  <span className="font-bold text-[#00D1FF]">{m.bankName || 'Bank SMS'}</span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-[#00D1FF]">{m.bankName}</span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#161C28] text-[#8E99AE]">
+                      @{m.forwardedBy}
+                    </span>
+                  </div>
                   <span className="text-[10px] text-[#8E99AE]">
-                    {m.timestamp ? new Date(m.timestamp).toLocaleTimeString() : 'Recent'}
+                    {m.timestamp ? new Date(m.timestamp).toLocaleString() : 'Recent'}
                   </span>
                 </div>
                 <p className="font-mono text-[11px] text-[#8E99AE] leading-relaxed break-words">
-                  {m.rawMessage || `Received ETB ${m.amount} from ${m.sender || 'Unknown'} (Ref: ${m.referenceCode || 'N/A'})`}
+                  {m.rawText}
                 </p>
               </div>
             ))
