@@ -98,6 +98,7 @@ export default function PosIngestionModal({ isOpen, onClose }) {
 
   const channelDevices = devices.filter(d => d.type === selectedPos);
   const channelEntries = salesEntries.filter(e => e.systemType === selectedPos);
+  const activeDevice = channelDevices.find(d => d.id === selectedDeviceId) || channelDevices[0] || null;
 
   // Summary totals matching Flutter PosIngestionScreen._buildSummarySection
   const restaurantTotal = channelEntries.reduce((sum, e) => sum + (Number(e.field1Amount) || 0), 0);
@@ -126,8 +127,8 @@ export default function PosIngestionModal({ isOpen, onClose }) {
       showToast('Cashier name is required', 'error');
       return false;
     }
-    if (!selectedDeviceId) {
-      showToast('Please select a device', 'error');
+    if (!activeDevice) {
+      showToast('Please select a POS channel device first', 'error');
       return false;
     }
     return true;
@@ -136,6 +137,10 @@ export default function PosIngestionModal({ isOpen, onClose }) {
   const openIngestWorkflow = () => {
     if (channelDevices.length === 0) {
       showToast('Please add POS devices in Settings first.', 'error');
+      return;
+    }
+    if (!activeDevice) {
+      showToast('Please select a POS channel card above first.', 'error');
       return;
     }
     setShowIngestDialog(true);
@@ -148,8 +153,7 @@ export default function PosIngestionModal({ isOpen, onClose }) {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const targetDev = channelDevices.find(d => d.id === selectedDeviceId);
-    const devName = targetDev ? targetDev.name : 'Counter 1';
+    const devName = activeDevice ? activeDevice.name : 'Counter 1';
     const cashier = cashierName.trim();
 
     setIsProcessing(true);
@@ -175,8 +179,7 @@ export default function PosIngestionModal({ isOpen, onClose }) {
    */
   const handleApiImport = async () => {
     if (!validateBeforeIngest()) return;
-    const targetDev = channelDevices.find(d => d.id === selectedDeviceId);
-    const devName = targetDev ? targetDev.name : 'Counter 1';
+    const devName = activeDevice ? activeDevice.name : 'Counter 1';
     const cashier = cashierName.trim();
 
     setShowIngestDialog(false);
@@ -399,11 +402,18 @@ export default function PosIngestionModal({ isOpen, onClose }) {
           </div>
         </div>
 
-        {/* 3. Active POS Channels Device Grid */}
+        {/* 3. Active POS Channels Device Grid (Selectable Source Device) */}
         <div className="space-y-3">
-          <span className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-widest block">
-            ACTIVE POS CHANNELS
-          </span>
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-bold text-[#8E99AE] uppercase tracking-widest">
+              ACTIVE POS CHANNELS — CLICK TO SELECT DEVICE
+            </span>
+            {activeDevice && (
+              <span className="text-[10px] font-bold text-[#00D1FF] bg-[#00D1FF]/10 px-2 py-0.5 rounded-full border border-[#00D1FF]/30">
+                Selected: {activeDevice.name}
+              </span>
+            )}
+          </div>
 
           {channelDevices.length === 0 ? (
             <div className="p-4 bg-[#161C28]/60 border border-[#1E2635] rounded-2xl text-center text-xs text-[#8E99AE]">
@@ -412,21 +422,24 @@ export default function PosIngestionModal({ isOpen, onClose }) {
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {channelDevices.map(d => {
-                const isSelected = selectedDeviceId === d.id || d.isSyncing;
+                const isSelected = selectedDeviceId === d.id;
                 return (
-                  <div
+                  <button
                     key={d.id}
+                    type="button"
                     onClick={() => setSelectedDeviceId(d.id)}
-                    className={`p-3.5 rounded-2xl border flex items-center justify-between cursor-pointer transition-colors ${
-                      selectedDeviceId === d.id
-                        ? 'bg-[#161C28] border-[#00D1FF]'
-                        : isSelected
-                        ? 'bg-[#161C28] border-[#00D1FF]/40'
-                        : 'bg-[#161C28]/60 border-[#1E2635]'
+                    className={`w-full text-left p-3.5 rounded-2xl border flex items-center justify-between cursor-pointer transition-all ${
+                      isSelected
+                        ? 'bg-[#00D1FF]/10 border-[#00D1FF] shadow-[0_0_16px_rgba(0,209,255,0.18)]'
+                        : 'bg-[#161C28]/60 border-[#1E2635] hover:border-[#00D1FF]/40 hover:bg-[#161C28]'
                     }`}
                   >
                     <div className="flex items-center gap-3">
-                      <div className="p-2 rounded-lg bg-[#0D121D] text-[#00D1FF]">
+                      <div className={`p-2 rounded-lg transition-colors ${
+                        isSelected
+                          ? 'bg-[#00D1FF] text-[#0D121D]'
+                          : 'bg-[#0D121D] text-[#00D1FF]'
+                      }`}>
                         <Printer size={18} />
                       </div>
                       <div>
@@ -434,10 +447,16 @@ export default function PosIngestionModal({ isOpen, onClose }) {
                         <span className="text-[10px] text-[#8E99AE]">{d.location || 'Unknown'}</span>
                       </div>
                     </div>
-                    {d.isSyncing !== false && (
-                      <CheckCircle2 size={15} className="text-[#00FF94]" />
-                    )}
-                  </div>
+                    <div className="flex items-center gap-2">
+                      <span className="flex items-center gap-1 text-[10px] font-bold text-[#00FF94] uppercase">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#00FF94]" />
+                        {d.status || 'ONLINE'}
+                      </span>
+                      {isSelected && (
+                        <CheckCircle2 size={16} className="text-[#00D1FF]" />
+                      )}
+                    </div>
+                  </button>
                 );
               })}
             </div>
@@ -477,7 +496,9 @@ export default function PosIngestionModal({ isOpen, onClose }) {
             className="w-full py-3.5 px-6 rounded-xl bg-[#00D1FF] hover:bg-[#00D1FF]/90 text-[#0D121D] text-xs font-black flex items-center justify-center gap-2 transition-colors shadow-lg shadow-[#00D1FF]/10"
           >
             {isProcessing ? <RefreshCw size={16} className="animate-spin" /> : <UploadCloud size={16} />}
-            <span>Ingest {selectedPos} Sales Batch</span>
+            <span>
+              Ingest {selectedPos} Sales Batch{activeDevice ? ` (${activeDevice.name})` : ''}
+            </span>
           </button>
         </div>
 
@@ -601,12 +622,19 @@ export default function PosIngestionModal({ isOpen, onClose }) {
         </div>
       </div>
 
-      {/* --- POPUP 1: Ingest Sales Modal matching _showIngestionModal --- */}
+      {/* --- POPUP 1: Ingest Sales Modal (Device already selected via ACTIVE POS CHANNELS cards) --- */}
       {showIngestDialog && (
         <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
           <div className="w-full max-w-md bg-[#0D121D] border border-[#1E2635] rounded-2xl p-5 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between">
-              <h3 className="text-lg font-bold text-white">Ingest {selectedPos} Sales</h3>
+              <div>
+                <h3 className="text-lg font-bold text-white">Ingest {selectedPos} Sales</h3>
+                {activeDevice && (
+                  <p className="text-[11px] text-[#00D1FF] font-semibold mt-0.5">
+                    Target Channel: {activeDevice.name} ({activeDevice.location || 'Terminal'})
+                  </p>
+                )}
+              </div>
               <button onClick={() => setShowIngestDialog(false)} className="text-[#8E99AE] hover:text-white">
                 <X size={18} />
               </button>
@@ -624,21 +652,6 @@ export default function PosIngestionModal({ isOpen, onClose }) {
                   placeholder="Enter cashier name"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
                 />
-              </div>
-
-              <div>
-                <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-2">
-                  SELECT SOURCE DEVICE
-                </label>
-                <select
-                  value={selectedDeviceId}
-                  onChange={(e) => setSelectedDeviceId(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
-                >
-                  {channelDevices.map(d => (
-                    <option key={d.id} value={d.id}>{d.name}</option>
-                  ))}
-                </select>
               </div>
 
               <div className="grid grid-cols-2 gap-3 pt-2">
