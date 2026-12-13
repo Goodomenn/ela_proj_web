@@ -15,11 +15,18 @@ import {
   Utensils,
   Wine,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  ArrowLeft,
+  Clock,
+  Link2,
+  Trash2
 } from 'lucide-react';
 import { 
   subscribeToPosDevices, 
   subscribeToSalesEntries, 
+  subscribeToPosApiConfigs,
+  savePosApiConfig,
+  deletePosApiConfig,
   findExistingSalesEntry,
   saveSalesEntry,
   generateSalesId,
@@ -30,9 +37,14 @@ import { AppPermissions } from '../services/rbacService';
 import { 
   parseDetailedExcel, 
   parseCsvFile, 
-  simulateApiFetch, 
   checkIsLate 
 } from '../services/fileParserClient';
+import {
+  buildApiUrlForDate,
+  fetchAndSyncPosApi,
+  getLocalDateKey,
+  parseLocalDate
+} from '../services/posApiSyncService';
 
 export default function PosIngestionModal({ isOpen, onClose }) {
   const { user, isAdmin, hasPermission } = useAuth();
@@ -42,15 +54,25 @@ export default function PosIngestionModal({ isOpen, onClose }) {
   // Selected POS System ('CENET' or 'LOOP')
   const [selectedPos, setSelectedPos] = useState('CENET');
 
-  // Devices and Entries from Firestore
+  // Devices, API configs, and Entries from Firestore
   const [devices, setDevices] = useState([]);
   const [salesEntries, setSalesEntries] = useState([]);
+  const [apiConfigs, setApiConfigs] = useState([]);
   const [expandedEntryId, setExpandedEntryId] = useState(null);
 
   // Ingestion Modal Step State
   const [showIngestDialog, setShowIngestDialog] = useState(false);
+  const [ingestMode, setIngestMode] = useState('choose'); // 'choose' | 'api_config'
   const [cashierName, setCashierName] = useState('');
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
+
+  // API Endpoint Config Form State
+  const [apiEndpointUrl, setApiEndpointUrl] = useState('');
+  const [apiDateParam, setApiDateParam] = useState('date');
+  const [apiDateFormat, setApiDateFormat] = useState('YYYY-MM-DD');
+  const [apiAuthHeader, setApiAuthHeader] = useState('');
+  const [apiAutoSync, setApiAutoSync] = useState(true);
+  const [apiTargetDate, setApiTargetDate] = useState(() => getLocalDateKey(new Date()));
 
   // Duplicate / Update / Late Submission Dialog States
   const [duplicateInfo, setDuplicateInfo] = useState(null); // { dateStr, deviceName }
@@ -75,14 +97,16 @@ export default function PosIngestionModal({ isOpen, onClose }) {
     }
   }, [isOpen, canCenet, canLoop]);
 
-  // Subscribe to Devices and Sales Entries in real-time
+  // Subscribe to Devices, API Configs, and Sales Entries in real-time
   useEffect(() => {
     if (!isOpen) return;
     const unsubDevices = subscribeToPosDevices(setDevices);
     const unsubSales = subscribeToSalesEntries('ALL', setSalesEntries);
+    const unsubApis = subscribeToPosApiConfigs(setApiConfigs);
     return () => {
       unsubDevices();
       unsubSales();
+      unsubApis();
     };
   }, [isOpen]);
 
@@ -100,6 +124,19 @@ export default function PosIngestionModal({ isOpen, onClose }) {
   const channelEntries = salesEntries.filter(e => e.systemType === selectedPos);
   const activeDevice = channelDevices.find(d => d.id === selectedDeviceId) || channelDevices[0] || null;
 
+  const getApiConfigForDevice = (dev, sys = selectedPos) => {
+    if (!dev) return null;
+    const cleanId = (dev.id || dev.name || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const expectedId = `${sys}_${cleanId}`;
+    return (
+      apiConfigs.find(c => c.id === expectedId) ||
+      apiConfigs.find(c => c.systemType === sys && (c.deviceId === dev.id || c.deviceName === dev.name)) ||
+      null
+    );
+  };
+
+  const activeApiConfig = getApiConfigForDevice(activeDevice, selectedPos);
+
   // Summary totals matching Flutter PosIngestionScreen._buildSummarySection
   const restaurantTotal = channelEntries.reduce((sum, e) => sum + (Number(e.field1Amount) || 0), 0);
   const loungeTotal = channelEntries.reduce((sum, e) => sum + (Number(e.field2Amount) || 0), 0);
@@ -107,7 +144,7 @@ export default function PosIngestionModal({ isOpen, onClose }) {
 
   const showToast = (text, type = 'success') => {
     setNotification({ text, type });
-    setTimeout(() => setNotification(null), 4500);
+    setTimeout(() => setNotification(null), 5500);
   };
 
   const formatDdMm = (dateStr) => {
@@ -143,7 +180,23 @@ export default function PosIngestionModal({ isOpen, onClose }) {
       showToast('Please select a POS channel card above first.', 'error');
       return;
     }
+    setIngestMode('choose');
     setShowIngestDialog(true);
+  };
+
+  const openApiConfigPanel = () => {
+    if (!activeDevice) {
+      showToast('Please select a POS channel card first.', 'error');
+      return;
+    }
+    const existing = getApiConfigForDevice(activeDevice, selectedPos);
+    setApiEndpointUrl(existing?.endpointUrl || '');
+    setApiDateParam(existing?.dateParamName || 'date');
+    setApiDateFormat(existing?.dateFormat || 'YYYY-MM-DD');
+    setApiAuthHeader(existing?.authHeader || '');
+    setApiAutoSync(existing ? existing.enabled !== false : true);
+    setApiTargetDate(getLocalDateKey(new Date()));
+    setIngestMode('api_config');
   };
 
   /**
@@ -174,21 +227,84 @@ export default function PosIngestionModal({ isOpen, onClose }) {
     }
   };
 
-  /**
-   * API Import Handler matching Flutter _handleApiImport
-   */
-  const handleApiImport = async () => {
-    if (!validateBeforeIngest()) return;
-    const devName = activeDevice ? activeDevice.name : 'Counter 1';
-    const cashier = cashierName.trim();
+  const buildConfigPayload = () => {
+    const cleanDev = (activeDevice.id || activeDevice.name || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const id = activeApiConfig?.id || `${selectedPos}_${cleanDev}`;
+    return {
+      ...activeApiConfig,
+      id,
+      systemType: selectedPos,
+      deviceId: activeDevice.id,
+      deviceName: activeDevice.name,
+      endpointUrl: apiEndpointUrl.trim(),
+      dateParamName: (apiDateParam || 'date').trim(),
+      dateFormat: apiDateFormat || 'YYYY-MM-DD',
+      authHeader: apiAuthHeader.trim(),
+      cashierName: cashierName.trim() || activeApiConfig?.cashierName || user?.username || 'API Auto Sync',
+      enabled: Boolean(apiAutoSync),
+      intervalMinutes: 50
+    };
+  };
 
-    setShowIngestDialog(false);
+  /**
+   * Save Website API Endpoint and optionally fetch + deduplicate right away
+   */
+  const handleSaveAndFetchApi = async (fetchNow = true) => {
+    if (!activeDevice) {
+      showToast('Please select a POS channel device first.', 'error');
+      return;
+    }
+    const trimmedUrl = apiEndpointUrl.trim();
+    if (!trimmedUrl || !/^https?:\/\//i.test(trimmedUrl)) {
+      showToast('Enter a valid website API endpoint URL starting with http:// or https://', 'error');
+      return;
+    }
+
     setIsProcessing(true);
     try {
-      const parsed = simulateApiFetch(selectedPos);
-      await processParsedData(parsed, devName, cashier);
+      const configPayload = buildConfigPayload();
+      const savedConfig = await savePosApiConfig(configPayload);
+
+      if (!fetchNow) {
+        setShowIngestDialog(false);
+        showToast(
+          `Saved ${selectedPos} (${activeDevice.name}) API endpoint${savedConfig.enabled ? ' — auto-syncing every 50 min' : ''}.`,
+          'success'
+        );
+        return;
+      }
+
+      const targetDateObj = parseLocalDate(apiTargetDate || new Date());
+      const result = await fetchAndSyncPosApi(savedConfig, {
+        targetDate: targetDateObj,
+        cashierOverride: cashierName.trim() || user?.username || 'API Auto Sync'
+      });
+
+      setShowIngestDialog(false);
+      if (result.status === 'SKIPPED_DUPLICATE') {
+        showToast(result.message || `All ${result.skippedCount} items already in database — no duplicates recorded.`, 'success');
+      } else if (result.status === 'EMPTY') {
+        showToast(`API responded OK for ${result.dateKey}, but returned 0 sales items.`, 'error');
+      } else {
+        showToast(result.message || `${selectedPos} API Sync Complete`, 'success');
+      }
     } catch (err) {
-      showToast('API Import failed: ' + err.message, 'error');
+      showToast(`API Import failed: ${err.message}`, 'error');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleDeleteApiConfig = async () => {
+    if (!activeApiConfig?.id) return;
+    setIsProcessing(true);
+    try {
+      await deletePosApiConfig(activeApiConfig.id);
+      setApiEndpointUrl('');
+      setShowIngestDialog(false);
+      showToast(`Removed API endpoint configuration for ${activeDevice?.name || selectedPos}.`, 'success');
+    } catch (err) {
+      showToast(`Failed to remove API config: ${err.message}`, 'error');
     } finally {
       setIsProcessing(false);
     }
@@ -423,6 +539,7 @@ export default function PosIngestionModal({ isOpen, onClose }) {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {channelDevices.map(d => {
                 const isSelected = selectedDeviceId === d.id;
+                const devApi = getApiConfigForDevice(d, selectedPos);
                 return (
                   <button
                     key={d.id}
@@ -448,6 +565,15 @@ export default function PosIngestionModal({ isOpen, onClose }) {
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
+                      {devApi?.enabled && (
+                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase border ${
+                          devApi.lastStatus === 'ERROR'
+                            ? 'bg-[#FF4D4D]/10 text-[#FF4D4D] border-[#FF4D4D]/30'
+                            : 'bg-[#00D1FF]/10 text-[#00D1FF] border-[#00D1FF]/30'
+                        }`}>
+                          {devApi.lastStatus === 'ERROR' ? 'API ERR' : 'API 50M'}
+                        </span>
+                      )}
                       <span className="flex items-center gap-1 text-[10px] font-bold text-[#00FF94] uppercase">
                         <span className="w-1.5 h-1.5 rounded-full bg-[#00FF94]" />
                         {d.status || 'ONLINE'}
@@ -472,7 +598,7 @@ export default function PosIngestionModal({ isOpen, onClose }) {
             <div>
               <h4 className="text-base font-bold text-white">Data Ingestion Hub</h4>
               <p className="text-xs text-[#8E99AE] mt-1 leading-relaxed">
-                Securely upload POS ledger exports<br />via XLSX, CSV or REST API
+                Securely upload POS ledger exports<br />via XLSX, CSV or REST API (50-min auto sync)
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2">
@@ -487,6 +613,36 @@ export default function PosIngestionModal({ isOpen, onClose }) {
                 PDF AUDIT
               </span>
             </div>
+
+            {activeApiConfig && (
+              <div className={`w-full max-w-xl p-3 rounded-xl border text-left text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                activeApiConfig.lastStatus === 'ERROR'
+                  ? 'bg-[#FF4D4D]/10 border-[#FF4D4D]/30 text-[#FF4D4D]'
+                  : 'bg-[#0D121D] border-[#1E2635] text-[#8E99AE]'
+              }`}>
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <Clock size={12} className={activeApiConfig.lastStatus === 'ERROR' ? 'text-[#FF4D4D]' : 'text-[#00D1FF]'} />
+                    <span className="font-bold text-white truncate">
+                      {activeApiConfig.deviceName} API {activeApiConfig.enabled ? '• Auto-Sync Every 50m' : '• Paused'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] truncate text-[#8E99AE]">
+                    {activeApiConfig.lastMessage || activeApiConfig.endpointUrl}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowIngestDialog(true);
+                    openApiConfigPanel();
+                  }}
+                  className="shrink-0 px-3 py-1.5 rounded-lg bg-[#00D1FF]/15 border border-[#00D1FF]/30 text-[#00D1FF] text-[11px] font-bold hover:bg-[#00D1FF]/25 transition-colors"
+                >
+                  Configure / Sync
+                </button>
+              </div>
+            )}
           </div>
 
           <button
@@ -622,65 +778,268 @@ export default function PosIngestionModal({ isOpen, onClose }) {
         </div>
       </div>
 
-      {/* --- POPUP 1: Ingest Sales Modal (Device already selected via ACTIVE POS CHANNELS cards) --- */}
-      {showIngestDialog && (
-        <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
-          <div className="w-full max-w-md bg-[#0D121D] border border-[#1E2635] rounded-2xl p-5 space-y-5 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-lg font-bold text-white">Ingest {selectedPos} Sales</h3>
-                {activeDevice && (
-                  <p className="text-[11px] text-[#00D1FF] font-semibold mt-0.5">
-                    Target Channel: {activeDevice.name} ({activeDevice.location || 'Terminal'})
-                  </p>
-                )}
-              </div>
-              <button onClick={() => setShowIngestDialog(false)} className="text-[#8E99AE] hover:text-white">
-                <X size={18} />
-              </button>
-            </div>
+      {/* --- POPUP 1: Ingest Sales Modal (Choose Excel vs API Endpoint Configuration) --- */}
+      {showIngestDialog && (() => {
+        let previewTodayUrl = '';
+        let previewNextDayUrl = '';
+        if (apiEndpointUrl.trim()) {
+          try {
+            const selectedDay = parseLocalDate(apiTargetDate || new Date());
+            const nextDay = new Date(selectedDay.getFullYear(), selectedDay.getMonth(), selectedDay.getDate() + 1, 12, 0, 0);
+            previewTodayUrl = buildApiUrlForDate(apiEndpointUrl, selectedDay, apiDateParam, apiDateFormat);
+            previewNextDayUrl = buildApiUrlForDate(apiEndpointUrl, nextDay, apiDateParam, apiDateFormat);
+          } catch (_) {
+            previewTodayUrl = '';
+          }
+        }
 
-            <div className="space-y-4 text-xs">
-              <div>
-                <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-2">
-                  CASHIER NAME
-                </label>
-                <input
-                  type="text"
-                  value={cashierName}
-                  onChange={(e) => setCashierName(e.target.value)}
-                  placeholder="Enter cashier name"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (validateBeforeIngest()) {
-                      excelInputRef.current?.click();
-                    }
-                  }}
-                  className="py-4 px-3 rounded-xl bg-[#161C28] border border-[#1E2635] hover:border-[#00FF94] flex flex-col items-center gap-2.5 transition-colors"
-                >
-                  <FileSpreadsheet size={24} className="text-[#00FF94]" />
-                  <span className="text-xs font-bold text-white">Excel Upload</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleApiImport}
-                  className="py-4 px-3 rounded-xl bg-[#161C28] border border-[#1E2635] hover:border-[#00D1FF] flex flex-col items-center gap-2.5 transition-colors"
-                >
-                  <Webhook size={24} className="text-[#00D1FF]" />
-                  <span className="text-xs font-bold text-white">API Import</span>
+        return (
+          <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+            <div className={`w-full ${ingestMode === 'api_config' ? 'max-w-lg' : 'max-w-md'} bg-[#0D121D] border border-[#1E2635] rounded-2xl p-5 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto`}>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  {ingestMode === 'api_config' && (
+                    <button
+                      type="button"
+                      onClick={() => setIngestMode('choose')}
+                      className="p-1.5 rounded-lg bg-[#161C28] text-[#8E99AE] hover:text-white transition-colors"
+                      title="Back to Import Methods"
+                    >
+                      <ArrowLeft size={16} />
+                    </button>
+                  )}
+                  <div>
+                    <h3 className="text-lg font-bold text-white">
+                      {ingestMode === 'api_config' ? `${selectedPos} Website API Setup` : `Ingest ${selectedPos} Sales`}
+                    </h3>
+                    {activeDevice && (
+                      <p className="text-[11px] text-[#00D1FF] font-semibold mt-0.5">
+                        Target Channel: {activeDevice.name} ({activeDevice.location || 'Terminal'})
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <button onClick={() => setShowIngestDialog(false)} className="text-[#8E99AE] hover:text-white">
+                  <X size={18} />
                 </button>
               </div>
+
+              {ingestMode === 'choose' ? (
+                <div className="space-y-4 text-xs">
+                  <div>
+                    <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-2">
+                      CASHIER NAME
+                    </label>
+                    <input
+                      type="text"
+                      value={cashierName}
+                      onChange={(e) => setCashierName(e.target.value)}
+                      placeholder="Enter cashier name"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (validateBeforeIngest()) {
+                          excelInputRef.current?.click();
+                        }
+                      }}
+                      className="py-4 px-3 rounded-xl bg-[#161C28] border border-[#1E2635] hover:border-[#00FF94] flex flex-col items-center gap-2.5 transition-colors"
+                    >
+                      <FileSpreadsheet size={24} className="text-[#00FF94]" />
+                      <span className="text-xs font-bold text-white">Excel Upload</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={openApiConfigPanel}
+                      className="py-4 px-3 rounded-xl bg-[#161C28] border border-[#1E2635] hover:border-[#00D1FF] flex flex-col items-center gap-2.5 transition-colors"
+                    >
+                      <Webhook size={24} className="text-[#00D1FF]" />
+                      <span className="text-xs font-bold text-white">API Import</span>
+                      {activeApiConfig?.endpointUrl && (
+                        <span className="text-[10px] text-[#00D1FF] font-semibold">
+                          Configured (50m)
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-4 text-xs">
+                  <div>
+                    <label className="text-[10px] font-bold text-[#8E99AE] uppercase flex items-center gap-1.5 mb-2">
+                      <Link2 size={12} className="text-[#00D1FF]" />
+                      <span>WEBSITE API ENDPOINT URL *</span>
+                    </label>
+                    <input
+                      type="url"
+                      value={apiEndpointUrl}
+                      onChange={(e) => setApiEndpointUrl(e.target.value)}
+                      placeholder="https://example.com/api/sales?date={date}"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF] font-mono text-[11px]"
+                      autoFocus
+                    />
+                    <p className="text-[10px] text-[#8E99AE] mt-1.5 leading-relaxed">
+                      Enter your POS website URL. Use <code className="text-[#00D1FF]">{'{date}'}</code> or let it auto-update the query date parameter for each new day.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1.5">
+                        DATE PARAM NAME
+                      </label>
+                      <input
+                        type="text"
+                        value={apiDateParam}
+                        onChange={(e) => setApiDateParam(e.target.value)}
+                        placeholder="date"
+                        className="w-full px-3 py-2 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1.5">
+                        DATE FORMAT
+                      </label>
+                      <select
+                        value={apiDateFormat}
+                        onChange={(e) => setApiDateFormat(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
+                      >
+                        <option value="YYYY-MM-DD">YYYY-MM-DD</option>
+                        <option value="YYYYMMDD">YYYYMMDD</option>
+                        <option value="DD-MM-YYYY">DD-MM-YYYY</option>
+                        <option value="DD/MM/YYYY">DD/MM/YYYY</option>
+                        <option value="MM-DD-YYYY">MM-DD-YYYY</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1.5">
+                        FETCH DATE NOW
+                      </label>
+                      <input
+                        type="date"
+                        value={apiTargetDate}
+                        onChange={(e) => setApiTargetDate(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1.5">
+                        CASHIER / OPERATOR
+                      </label>
+                      <input
+                        type="text"
+                        value={cashierName}
+                        onChange={(e) => setCashierName(e.target.value)}
+                        placeholder={user?.username || 'API Auto Sync'}
+                        className="w-full px-3 py-2 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[10px] font-bold text-[#8E99AE] uppercase block mb-1.5">
+                        API KEY / TOKEN (OPTIONAL)
+                      </label>
+                      <input
+                        type="password"
+                        value={apiAuthHeader}
+                        onChange={(e) => setApiAuthHeader(e.target.value)}
+                        placeholder="Bearer token or API key"
+                        className="w-full px-3 py-2 rounded-xl bg-[#161C28] border border-[#1E2635] text-white focus:outline-none focus:border-[#00D1FF]"
+                      />
+                    </div>
+                  </div>
+
+                  {previewTodayUrl && (
+                    <div className="p-3 rounded-xl bg-[#161C28] border border-[#1E2635] space-y-1.5">
+                      <span className="text-[10px] font-bold text-[#00D1FF] uppercase tracking-wider block">
+                        Dynamic Daily Request Preview
+                      </span>
+                      <div className="text-[11px] font-mono text-white break-all">
+                        <span className="text-[#8E99AE]">Selected day: </span>{previewTodayUrl}
+                      </div>
+                      <div className="text-[11px] font-mono text-[#00FF94]/90 break-all">
+                        <span className="text-[#8E99AE]">Next day: </span>{previewNextDayUrl}
+                      </div>
+                    </div>
+                  )}
+
+                  <label className="flex items-start gap-3 p-3 rounded-xl bg-[#161C28] border border-[#1E2635] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={apiAutoSync}
+                      onChange={(e) => setApiAutoSync(e.target.checked)}
+                      className="mt-0.5 accent-[#00D1FF]"
+                    />
+                    <div className="space-y-0.5">
+                      <span className="font-bold text-white block">
+                        Auto-fetch from website every 50 minutes
+                      </span>
+                      <span className="text-[10px] text-[#8E99AE] block leading-relaxed">
+                        Automatically updates the date parameter each day and checks <code className="text-[#00D1FF]">sales_entries</code> &amp; <code className="text-[#00D1FF]">daily_summary</code> before saving to prevent duplicate items.
+                      </span>
+                    </div>
+                  </label>
+
+                  {activeApiConfig?.lastMessage && (
+                    <div className={`p-2.5 rounded-xl border text-[11px] ${
+                      activeApiConfig.lastStatus === 'ERROR'
+                        ? 'bg-[#FF4D4D]/10 border-[#FF4D4D]/30 text-[#FF4D4D]'
+                        : 'bg-[#00FF94]/10 border-[#00FF94]/30 text-[#00FF94]'
+                    }`}>
+                      {activeApiConfig.lastMessage}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#1E2635]">
+                    {activeApiConfig?.id ? (
+                      <button
+                        type="button"
+                        onClick={handleDeleteApiConfig}
+                        disabled={isProcessing}
+                        className="px-3 py-2 rounded-xl bg-[#FF4D4D]/10 hover:bg-[#FF4D4D]/20 border border-[#FF4D4D]/30 text-[#FF4D4D] font-bold flex items-center gap-1.5 transition-colors"
+                      >
+                        <Trash2 size={13} />
+                        <span>Remove</span>
+                      </button>
+                    ) : <div />}
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSaveAndFetchApi(false)}
+                        disabled={isProcessing}
+                        className="px-3.5 py-2 rounded-xl bg-[#161C28] hover:bg-[#1E2635] border border-[#1E2635] text-white font-bold transition-colors"
+                      >
+                        Save Only
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSaveAndFetchApi(true)}
+                        disabled={isProcessing}
+                        className="px-4 py-2 rounded-xl bg-[#00D1FF] hover:bg-[#00D1FF]/90 text-[#0D121D] font-black flex items-center gap-1.5 transition-colors"
+                      >
+                        {isProcessing ? <RefreshCw size={14} className="animate-spin" /> : <Webhook size={14} />}
+                        <span>{isProcessing ? 'Fetching...' : 'Save & Fetch Now'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* --- POPUP 2: Duplicate Error Modal matching _showDuplicateError --- */}
       {duplicateInfo && (

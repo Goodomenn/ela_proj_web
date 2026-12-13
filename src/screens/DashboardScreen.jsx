@@ -17,7 +17,9 @@ import {
   Banknote,
   DollarSign,
   ArrowUpRight,
-  ArrowDownLeft
+  ArrowDownLeft,
+  AlertTriangle,
+  Webhook
 } from 'lucide-react';
 import FintechHeader from '../components/FintechHeader';
 import { FintechCard, SectionHeader, FintechBadge } from '../components/FintechCard';
@@ -27,9 +29,11 @@ import {
   subscribeToOverShortageResolutions,
   subscribeToReconciliationSettings,
   subscribeToPosDevices,
+  subscribeToPosApiConfigs,
   doesTxMatchSelectedUserBanks,
   formatETB 
 } from '../services/firebaseClient';
+import { getLocalDateKey, getYesterdayDate } from '../services/posApiSyncService';
 import { useAuth } from '../context/AuthContext';
 import { AppPermissions } from '../services/rbacService';
 
@@ -53,6 +57,7 @@ export default function DashboardScreen({
   const [resolutions, setResolutions] = useState([]);
   const [selectedUserBanks, setSelectedUserBanks] = useState([]);
   const [posDevices, setPosDevices] = useState([]);
+  const [apiConfigs, setApiConfigs] = useState([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -60,6 +65,7 @@ export default function DashboardScreen({
     const unsubTx = subscribeToTransactions((data) => setTransactions(data));
     const unsubRec = subscribeToReconciliationSettings((cfg) => setSelectedUserBanks(cfg.selectedUserBanks || []));
     const unsubPos = subscribeToPosDevices((devs) => setPosDevices(devs || []));
+    const unsubApis = subscribeToPosApiConfigs((cfgs) => setApiConfigs(cfgs || []));
     const unsubRes = subscribeToOverShortageResolutions((data) => {
       setResolutions(data);
       setLoading(false);
@@ -70,6 +76,7 @@ export default function DashboardScreen({
       unsubTx();
       unsubRec();
       unsubPos();
+      unsubApis();
       unsubRes();
     };
   }, []);
@@ -132,6 +139,34 @@ export default function DashboardScreen({
       })
     : ['All User Bank Accounts Included'];
 
+  const enabledApiConfigs = apiConfigs.filter(c => c.enabled && c.endpointUrl);
+  const yesterdayKey = getLocalDateKey(getYesterdayDate(now));
+  const apiAlerts = [];
+
+  for (const cfg of enabledApiConfigs) {
+    const hasYesterdayEntry = salesEntries.some(s => {
+      if (s.systemType !== cfg.systemType) return false;
+      if (cfg.deviceName && s.deviceName && s.deviceName !== cfg.deviceName) return false;
+      return getLocalDateKey(s.recordDate || s.date) === yesterdayKey;
+    });
+
+    if (cfg.lastStatus === 'ERROR') {
+      apiAlerts.push({
+        id: `${cfg.id}_err`,
+        title: `${cfg.systemType} (${cfg.deviceName}) API sync failed`,
+        detail: cfg.lastError || cfg.lastMessage || 'Unable to fetch from configured POS API endpoint.',
+        missingYesterday: !hasYesterdayEntry
+      });
+    } else if (!hasYesterdayEntry && !loading) {
+      apiAlerts.push({
+        id: `${cfg.id}_missing`,
+        title: `Report of yesterday (${yesterdayKey}) was not made for ${cfg.systemType} (${cfg.deviceName})`,
+        detail: 'No report for yesterday was recorded by the automated POS API. You can import it manually via Excel.',
+        missingYesterday: true
+      });
+    }
+  }
+
   return (
     <div className="flex-1 flex flex-col min-h-screen">
       <FintechHeader
@@ -165,6 +200,36 @@ export default function DashboardScreen({
 
       {/* Main Web Responsive Container */}
       <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+        {/* RED ALERT BANNER IF API SYNC FAILED OR YESTERDAY REPORT MISSING */}
+        {apiAlerts.length > 0 && (
+          <div className="bg-[#FF4D4D]/10 border border-[#FF4D4D]/40 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-[#FF4D4D]/20 text-[#FF4D4D] shrink-0">
+                <AlertTriangle size={18} />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-xs sm:text-sm font-black text-[#FF4D4D] uppercase tracking-wide">
+                  POS API / Yesterday Report Warning
+                </h3>
+                {apiAlerts.map(al => (
+                  <p key={al.id} className="text-xs text-white/90">
+                    <span className="font-bold text-[#FF4D4D]">{al.title}:</span> {al.detail}
+                  </p>
+                ))}
+              </div>
+            </div>
+            {canPos && (
+              <button
+                type="button"
+                onClick={onOpenPosIngestion}
+                className="shrink-0 px-4 py-2 rounded-xl bg-[#FF4D4D] hover:bg-[#FF4D4D]/90 text-white text-xs font-bold transition-colors"
+              >
+                Import Manually
+              </button>
+            )}
+          </div>
+        )}
+
         {/* TOP METRICS ROW (4 Cards on Desktop Web) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {/* Card 1: CENET POS Sales */}
@@ -587,6 +652,21 @@ export default function DashboardScreen({
                   </div>
                   <span className="text-xs font-bold text-[#FFB800]">Active</span>
                 </div>
+
+                {enabledApiConfigs.length > 0 && (
+                  <div className="p-3 rounded-xl bg-[#0D121D] border border-[#1E2635] flex items-center justify-between">
+                    <div className="flex items-center gap-2.5">
+                      <Webhook size={16} className={apiAlerts.length > 0 ? 'text-[#FF4D4D]' : 'text-[#00D1FF]'} />
+                      <div>
+                        <span className="text-xs font-bold text-white block">POS API Auto-Sync</span>
+                        <span className="text-[10px] text-[#8E99AE]">Polls every 50 min • Daily date</span>
+                      </div>
+                    </div>
+                    <span className={`text-xs font-bold ${apiAlerts.length > 0 ? 'text-[#FF4D4D]' : 'text-[#00D1FF]'}`}>
+                      {apiAlerts.length > 0 ? 'Attention' : `${enabledApiConfigs.length} Active`}
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
           </div>

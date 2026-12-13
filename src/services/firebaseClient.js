@@ -1504,6 +1504,79 @@ function simpleHashCode(str) {
 }
 
 /**
+ * Splits parsed item records into Main Dining/Restaurant (field1Amount) vs VIP Lounge/Beverage (field2Amount)
+ */
+export function splitFoodVsBeverageTotals(items = []) {
+  let field1Total = 0;
+  let field2Total = 0;
+
+  for (const item of items) {
+    const qty = Number(item.qty ?? item.quantity ?? 0);
+    const price = Number(item.price ?? item.unitPrice ?? 0);
+    const lineTotal = qty * price;
+    const combined = `${item.category || ''}${item.subCategory || ''}${item.name || ''}`.toLowerCase();
+    if (
+      combined.includes('lounge') ||
+      combined.includes('drink') ||
+      combined.includes('wine') ||
+      combined.includes('beer') ||
+      combined.includes('spirit') ||
+      combined.includes('beverage') ||
+      combined.includes('liquor') ||
+      combined.includes('bar')
+    ) {
+      field2Total += lineTotal;
+    } else {
+      field1Total += lineTotal;
+    }
+  }
+
+  return {
+    field1Amount: parseFloat(field1Total.toFixed(2)),
+    field2Amount: parseFloat(field2Total.toFixed(2)),
+    totalSales: parseFloat((field1Total + field2Total).toFixed(2))
+  };
+}
+
+/**
+ * Builds deterministic Firestore document ID for `daily_summary` items
+ */
+export function buildDailySummaryItemId(systemType, deviceName, fallbackDate, item) {
+  const cleanDevice = (deviceName || 'Device').replace(/[^a-zA-Z0-9]/g, '_');
+  const itemDate = new Date(item?.date || fallbackDate || Date.now());
+  const y = itemDate.getFullYear();
+  const m = String(itemDate.getMonth() + 1).padStart(2, '0');
+  const day = String(itemDate.getDate()).padStart(2, '0');
+  const code = String(item?.code || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const name = String(item?.name || '').trim();
+  return `${systemType}_${cleanDevice}_${y}${m}${day}_${code}_${simpleHashCode(name)}`;
+}
+
+async function writeDailySummaryItemsBatch(entry, items) {
+  if (!db || !items || items.length === 0) return;
+  for (let i = 0; i < items.length; i += 450) {
+    const chunk = items.slice(i, i + 450);
+    const batch = writeBatch(db);
+    for (const item of chunk) {
+      const itemDate = new Date(item.date || entry.recordDate || Date.now());
+      const itemId = buildDailySummaryItemId(entry.systemType, entry.deviceName, entry.recordDate, item);
+      batch.set(doc(db, 'daily_summary', itemId), {
+        category: item.category || 'General',
+        subCategory: item.subCategory || 'General',
+        code: item.code || '',
+        name: item.name || '',
+        qty: Number(item.qty ?? item.quantity ?? 0),
+        price: Number(item.price ?? item.unitPrice ?? 0),
+        date: item.date || itemDate.toISOString(),
+        systemType: entry.systemType,
+        deviceName: entry.deviceName
+      });
+    }
+    await batch.commit();
+  }
+}
+
+/**
  * Save POS sales entry & batch-upload detailed items to `daily_summary` matching Flutter SalesService.saveEntry
  */
 export async function saveSalesEntry(entry) {
@@ -1515,34 +1588,200 @@ export async function saveSalesEntry(entry) {
   };
 
   await setDoc(doc(db, 'sales_entries', docId), payload);
+  await writeDailySummaryItemsBatch(payload, Array.isArray(entry.items) ? entry.items : []);
+}
 
-  const items = Array.isArray(entry.items) ? entry.items : [];
-  if (items.length > 0) {
-    const cleanDevice = (entry.deviceName || 'Device').replace(/[^a-zA-Z0-9]/g, '_');
-    for (let i = 0; i < items.length; i += 450) {
-      const chunk = items.slice(i, i + 450);
-      const batch = writeBatch(db);
-      for (const item of chunk) {
-        const itemDate = new Date(item.date || entry.recordDate || Date.now());
-        const y = itemDate.getFullYear();
-        const m = String(itemDate.getMonth() + 1).padStart(2, '0');
-        const day = String(itemDate.getDate()).padStart(2, '0');
-        const itemId = `${entry.systemType}_${cleanDevice}_${y}${m}${day}_${item.code || ''}_${simpleHashCode(item.name || '')}`;
-        batch.set(doc(db, 'daily_summary', itemId), {
-          category: item.category || 'General',
-          subCategory: item.subCategory || 'General',
-          code: item.code || '',
-          name: item.name || '',
-          qty: Number(item.qty ?? item.quantity ?? 0),
-          price: Number(item.price ?? item.unitPrice ?? 0),
-          date: item.date || itemDate.toISOString(),
-          systemType: entry.systemType,
-          deviceName: entry.deviceName
-        });
+/**
+ * Deduplicate items against Firestore (`sales_entries` + `daily_summary`) BEFORE recording.
+ * Avoids inserting duplicate items on repeated 50-minute API sync polls.
+ */
+export async function saveSalesEntryWithDeduplication(entry) {
+  if (!db) throw new Error('Firestore unavailable');
+  const docId = entry.id || generateSalesId(entry.recordDate, entry.systemType, entry.deviceName);
+  const existing = await findExistingSalesEntry(entry.recordDate, entry.systemType, entry.deviceName);
+  const incomingItems = Array.isArray(entry.items) ? entry.items : [];
+
+  // Summary-only API payload (no line-item breakdown)
+  if (incomingItems.length === 0) {
+    if (existing) {
+      const sameTotal = Math.abs(Number(existing.totalSales || 0) - Number(entry.totalSales || 0)) < 0.01;
+      const sameF1 = Math.abs(Number(existing.field1Amount || 0) - Number(entry.field1Amount || 0)) < 0.01;
+      const sameF2 = Math.abs(Number(existing.field2Amount || 0) - Number(entry.field2Amount || 0)) < 0.01;
+      const sameOrders = Number(existing.totalOrders || 0) === Number(entry.totalOrders || 0);
+      if (sameTotal && sameF1 && sameF2 && sameOrders) {
+        return {
+          status: 'SKIPPED_DUPLICATE',
+          addedCount: 0,
+          updatedCount: 0,
+          skippedCount: 1,
+          entry: existing
+        };
       }
-      await batch.commit();
+    }
+    await saveSalesEntry({ ...entry, id: docId });
+    return {
+      status: existing ? 'UPDATED' : 'CREATED',
+      addedCount: existing ? 0 : 1,
+      updatedCount: existing ? 1 : 0,
+      skippedCount: 0,
+      entry: { ...entry, id: docId }
+    };
+  }
+
+  // Collapse duplicate items within the incoming payload itself using deterministic itemId
+  const incomingById = new Map();
+  for (const rawItem of incomingItems) {
+    const itemId = buildDailySummaryItemId(entry.systemType, entry.deviceName, entry.recordDate, rawItem);
+    const normItem = {
+      category: rawItem.category || 'General',
+      subCategory: rawItem.subCategory || 'General',
+      code: String(rawItem.code || '').trim(),
+      name: String(rawItem.name || '').trim(),
+      qty: Number(rawItem.qty ?? rawItem.quantity ?? 0),
+      price: Number(rawItem.price ?? rawItem.unitPrice ?? 0),
+      date: rawItem.date || entry.recordDate || new Date().toISOString()
+    };
+    const prev = incomingById.get(itemId);
+    if (prev) {
+      prev.qty = parseFloat((prev.qty + normItem.qty).toFixed(4));
+      if (normItem.price > 0) prev.price = normItem.price;
+    } else {
+      incomingById.set(itemId, normItem);
     }
   }
+
+  // Map existing items from `sales_entries/{docId}`
+  const mergedById = new Map();
+  const existingItems = Array.isArray(existing?.items) ? existing.items : [];
+  for (const exItem of existingItems) {
+    const itemId = buildDailySummaryItemId(entry.systemType, entry.deviceName, entry.recordDate, exItem);
+    mergedById.set(itemId, { ...exItem });
+  }
+
+  // For incoming items not present in `existing.items`, also check `daily_summary/{itemId}` in Firestore directly
+  const missingIds = [...incomingById.keys()].filter(id => !mergedById.has(id));
+  const dailySummaryById = new Map();
+  for (let i = 0; i < missingIds.length; i += 25) {
+    const slice = missingIds.slice(i, i + 25);
+    const snaps = await Promise.all(slice.map(id => getDoc(doc(db, 'daily_summary', id)).catch(() => null)));
+    snaps.forEach((snap, idx) => {
+      if (snap && snap.exists()) {
+        dailySummaryById.set(slice[idx], snap.data());
+      }
+    });
+  }
+
+  let addedCount = 0;
+  let updatedCount = 0;
+  let skippedCount = 0;
+  const itemsToWriteSummary = [];
+
+  for (const [itemId, incItem] of incomingById.entries()) {
+    const existingItem = mergedById.get(itemId) || dailySummaryById.get(itemId);
+    if (existingItem) {
+      const exQty = Number(existingItem.qty ?? existingItem.quantity ?? 0);
+      const exPrice = Number(existingItem.price ?? existingItem.unitPrice ?? 0);
+      const sameQty = Math.abs(exQty - incItem.qty) < 0.001;
+      const samePrice = Math.abs(exPrice - incItem.price) < 0.01;
+      const sameName = String(existingItem.name || '').trim() === incItem.name;
+
+      if (sameQty && samePrice && sameName) {
+        skippedCount++;
+        if (!mergedById.has(itemId)) {
+          mergedById.set(itemId, existingItem);
+        }
+      } else {
+        updatedCount++;
+        mergedById.set(itemId, incItem);
+        itemsToWriteSummary.push(incItem);
+      }
+    } else {
+      addedCount++;
+      mergedById.set(itemId, incItem);
+      itemsToWriteSummary.push(incItem);
+    }
+  }
+
+  if (addedCount === 0 && updatedCount === 0) {
+    return {
+      status: 'SKIPPED_DUPLICATE',
+      addedCount: 0,
+      updatedCount: 0,
+      skippedCount,
+      entry: existing
+    };
+  }
+
+  const mergedItems = [...mergedById.values()];
+  const totals = splitFoodVsBeverageTotals(mergedItems);
+  const finalPayload = {
+    ...existing,
+    ...entry,
+    id: docId,
+    field1Amount: totals.field1Amount,
+    field2Amount: totals.field2Amount,
+    totalSales: totals.totalSales,
+    totalOrders: mergedItems.length,
+    items: mergedItems
+  };
+
+  await setDoc(doc(db, 'sales_entries', docId), finalPayload);
+  await writeDailySummaryItemsBatch(finalPayload, itemsToWriteSummary);
+
+  return {
+    status: existing ? 'UPDATED' : 'CREATED',
+    addedCount,
+    updatedCount,
+    skippedCount,
+    entry: finalPayload
+  };
+}
+
+/**
+ * Subscribe to POS API endpoint configurations (`pos_api_configs` collection)
+ */
+export function subscribeToPosApiConfigs(callback) {
+  if (!db) {
+    callback([]);
+    return () => {};
+  }
+  try {
+    return onSnapshot(collection(db, 'pos_api_configs'), (snapshot) => {
+      const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+      callback(list);
+    }, (err) => {
+      console.warn('[POS API Config Subscription Error]:', err.message);
+      callback([]);
+    });
+  } catch (err) {
+    console.warn('[POS API Config Init Error]:', err.message);
+    callback([]);
+    return () => {};
+  }
+}
+
+/**
+ * Save or update a POS API endpoint configuration in `pos_api_configs`
+ */
+export async function savePosApiConfig(config) {
+  if (!db) throw new Error('Firestore unavailable');
+  const cleanDev = (config.deviceId || config.deviceName || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const id = config.id || `${config.systemType || 'CENET'}_${cleanDev}`;
+  const payload = {
+    ...config,
+    id,
+    updatedAt: new Date().toISOString()
+  };
+  await setDoc(doc(db, 'pos_api_configs', id), payload, { merge: true });
+  return payload;
+}
+
+/**
+ * Delete a POS API endpoint configuration
+ */
+export async function deletePosApiConfig(configId) {
+  if (!db || !configId) return;
+  await deleteDoc(doc(db, 'pos_api_configs', configId));
 }
 
 /**

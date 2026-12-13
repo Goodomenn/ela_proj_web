@@ -39,6 +39,8 @@ import ApprovalsModal from './screens/ApprovalsModal';
 import VerificationModal from './screens/VerificationModal';
 import { AuthProvider } from './context/AuthContext';
 import { AppPermissions } from './services/rbacService';
+import { subscribeToPosApiConfigs } from './services/firebaseClient';
+import { POS_API_SYNC_INTERVAL_MS, runScheduledPosApiSyncAll } from './services/posApiSyncService';
 
 function AppContent() {
   const { user, hasPermission, hasAnyPermission, isAdmin } = useAuth();
@@ -47,6 +49,31 @@ function AppContent() {
   const [activeTab, setActiveTab] = useState('home');
   const [activeSubScreen, setActiveSubScreen] = useState(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+
+  // Global 50-minute POS API auto-sync scheduler (keeps running across all tabs)
+  const apiConfigsRef = React.useRef([]);
+  React.useEffect(() => {
+    if (!user) return;
+    let initialRunDone = false;
+    const unsub = subscribeToPosApiConfigs((configs) => {
+      apiConfigsRef.current = configs || [];
+      if (!initialRunDone && configs && configs.length > 0) {
+        initialRunDone = true;
+        runScheduledPosApiSyncAll(configs).catch(() => {});
+      }
+    });
+
+    const intervalId = setInterval(() => {
+      if (apiConfigsRef.current.length > 0) {
+        runScheduledPosApiSyncAll(apiConfigsRef.current, { force: true }).catch(() => {});
+      }
+    }, POS_API_SYNC_INTERVAL_MS);
+
+    return () => {
+      unsub();
+      clearInterval(intervalId);
+    };
+  }, [user?.uid]);
 
   // If activeTab is settings but user lacks settings permission, fallback to home
   React.useEffect(() => {

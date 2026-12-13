@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import { splitFoodVsBeverageTotals } from './firebaseClient.js';
 
 /**
  * File Parser Client Utility matching the Flutter phone app's FileParserService
@@ -131,32 +132,13 @@ export async function parseDetailedExcel(file, systemType = 'CENET') {
         }
 
         // Splitting into Restaurant/Main Dining (field1) vs Lounge/Beverage (field2)
-        let field1Total = 0;
-        let field2Total = 0;
-
-        for (const item of extractedItems) {
-          const combined = `${item.category}${item.subCategory}${item.name}`.toLowerCase();
-          if (
-            combined.includes('lounge') ||
-            combined.includes('drink') ||
-            combined.includes('wine') ||
-            combined.includes('beer') ||
-            combined.includes('spirit') ||
-            combined.includes('beverage') ||
-            combined.includes('liquor') ||
-            combined.includes('bar')
-          ) {
-            field2Total += item.qty * item.price;
-          } else {
-            field1Total += item.qty * item.price;
-          }
-        }
+        const { field1Amount, field2Amount, totalSales } = splitFoodVsBeverageTotals(extractedItems);
 
         resolve({
           recordDate: recordDate.toISOString(),
-          field1Amount: parseFloat(field1Total.toFixed(2)),
-          field2Amount: parseFloat(field2Total.toFixed(2)),
-          totalSales: parseFloat((field1Total + field2Total).toFixed(2)),
+          field1Amount,
+          field2Amount,
+          totalSales,
           totalOrders: extractedItems.length,
           formatType: 'Excel',
           shiftName: file.name.includes('Terrace') ? 'Terrace Closing' : 'Shift Closing',
@@ -173,6 +155,55 @@ export async function parseDetailedExcel(file, systemType = 'CENET') {
 }
 
 /**
+ * Parses CSV text lines into items & split totals
+ */
+export function parseCsvText(text, recordDate = new Date(), formatType = 'CSV') {
+  const lines = String(text || '').split(/\r?\n/).filter(line => line.trim().length > 0);
+  const extractedItems = [];
+
+  for (const line of lines) {
+    const cells = line.split(',').map(c => c.trim().replace(/^["']|["']$/g, ''));
+    if (cells.length < 4) continue;
+    const code = cells[2] || '';
+    const name = cells[3] || '';
+    const lowerName = name.toLowerCase();
+    if (
+      lowerName.includes('item name') ||
+      lowerName === 'itemname' ||
+      lowerName === 'item_name' ||
+      lowerName === 'name' ||
+      lowerName.includes('total')
+    ) continue;
+    const qty = cells.length > 4 ? (parseFloat(cells[4].replace(/,/g, '')) || 1) : 1;
+    const price = cells.length > 5 ? (parseFloat(cells[5].replace(/,/g, '').replace(/\$/g, '')) || 0) : 0;
+    if (qty !== 0 || price !== 0) {
+      extractedItems.push({
+        category: cells[0] || 'General',
+        subCategory: cells[1] || 'General',
+        code,
+        name,
+        qty,
+        price,
+        date: recordDate.toISOString()
+      });
+    }
+  }
+
+  const { field1Amount, field2Amount, totalSales } = splitFoodVsBeverageTotals(extractedItems);
+
+  return {
+    recordDate: recordDate.toISOString(),
+    field1Amount,
+    field2Amount,
+    totalSales,
+    totalOrders: extractedItems.length,
+    formatType,
+    shiftName: 'Shift Closing',
+    items: extractedItems
+  };
+}
+
+/**
  * Parses a CSV File matching Flutter FileParserService.parseCsvBytes
  */
 export async function parseCsvFile(file, systemType = 'CENET') {
@@ -182,56 +213,8 @@ export async function parseCsvFile(file, systemType = 'CENET') {
     reader.onload = (e) => {
       try {
         const text = e.target.result;
-        const lines = text.split(/\r?\n/).filter(line => line.trim().length > 0);
         const recordDate = tryParseDateFromFilename(file.name) || new Date();
-        const extractedItems = [];
-
-        for (const line of lines) {
-          const cells = line.split(',').map(c => c.trim().replace(/^["']|["']$/g, ''));
-          if (cells.length < 4) continue;
-          const code = cells[2] || '';
-          const name = cells[3] || '';
-          if (name.toLowerCase().includes('item name') || name.toLowerCase().includes('total')) continue;
-          const qty = cells.length > 4 ? (parseFloat(cells[4].replace(/,/g, '')) || 1) : 1;
-          const price = cells.length > 5 ? (parseFloat(cells[5].replace(/,/g, '').replace(/\$/g, '')) || 0) : 0;
-          if (qty !== 0 || price !== 0) {
-            extractedItems.push({
-              category: cells[0] || 'General',
-              subCategory: cells[1] || 'General',
-              code,
-              name,
-              qty,
-              price,
-              date: recordDate.toISOString()
-            });
-          }
-        }
-
-        let field1Total = 0;
-        let field2Total = 0;
-        for (const item of extractedItems) {
-          const combined = `${item.category}${item.subCategory}${item.name}`.toLowerCase();
-          if (
-            combined.includes('lounge') || combined.includes('drink') || combined.includes('wine') ||
-            combined.includes('beer') || combined.includes('spirit') || combined.includes('beverage') ||
-            combined.includes('liquor') || combined.includes('bar')
-          ) {
-            field2Total += item.qty * item.price;
-          } else {
-            field1Total += item.qty * item.price;
-          }
-        }
-
-        resolve({
-          recordDate: recordDate.toISOString(),
-          field1Amount: parseFloat(field1Total.toFixed(2)),
-          field2Amount: parseFloat(field2Total.toFixed(2)),
-          totalSales: parseFloat((field1Total + field2Total).toFixed(2)),
-          totalOrders: extractedItems.length,
-          formatType: 'CSV',
-          shiftName: 'Shift Closing',
-          items: extractedItems
-        });
+        resolve(parseCsvText(text, recordDate, 'CSV'));
       } catch (err) {
         reject(new Error(`Failed to parse CSV file: ${err.message}`));
       }
