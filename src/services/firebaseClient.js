@@ -624,10 +624,26 @@ export function getClosingBalanceBefore(transactions, targetDateStr) {
 }
 
 /**
+ * Parses Date inputs safely (treats YYYY-MM-DD strings as local calendar noon to avoid UTC day-shift)
+ */
+export function parseLocalDate(dateInput = new Date()) {
+  if (dateInput instanceof Date && !isNaN(dateInput.getTime())) {
+    return new Date(dateInput);
+  }
+  const s = String(dateInput || '').trim();
+  const ymd = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (ymd) {
+    return new Date(parseInt(ymd[1], 10), parseInt(ymd[2], 10) - 1, parseInt(ymd[3], 10), 12, 0, 0);
+  }
+  const d = new Date(dateInput || Date.now());
+  return isNaN(d.getTime()) ? new Date() : d;
+}
+
+/**
  * Helper: format Date object to YYYYMMDD
  */
 function formatYyyyMmDd(dateInput) {
-  const d = dateInput instanceof Date ? dateInput : new Date(dateInput || Date.now());
+  const d = parseLocalDate(dateInput);
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
@@ -1468,12 +1484,9 @@ export async function clearAllSalesAndSummaryData() {
  * Generate POS Sales document ID matching Flutter SalesService.generateSalesId
  */
 export function generateSalesId(dateInput, systemType, deviceName) {
-  const d = dateInput instanceof Date ? dateInput : new Date(dateInput || Date.now());
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
+  const ymd = formatYyyyMmDd(dateInput);
   const cleanDevice = (deviceName || 'Device').replace(/[^a-zA-Z0-9]/g, '_');
-  return `${systemType}_${y}${m}${day}_${cleanDevice}`;
+  return `${systemType}_${ymd}_${cleanDevice}`;
 }
 
 /**
@@ -1543,13 +1556,10 @@ export function splitFoodVsBeverageTotals(items = []) {
  */
 export function buildDailySummaryItemId(systemType, deviceName, fallbackDate, item) {
   const cleanDevice = (deviceName || 'Device').replace(/[^a-zA-Z0-9]/g, '_');
-  const itemDate = new Date(item?.date || fallbackDate || Date.now());
-  const y = itemDate.getFullYear();
-  const m = String(itemDate.getMonth() + 1).padStart(2, '0');
-  const day = String(itemDate.getDate()).padStart(2, '0');
+  const ymd = formatYyyyMmDd(item?.date || fallbackDate || new Date());
   const code = String(item?.code || '').replace(/[^a-zA-Z0-9_-]/g, '');
   const name = String(item?.name || '').trim();
-  return `${systemType}_${cleanDevice}_${y}${m}${day}_${code}_${simpleHashCode(name)}`;
+  return `${systemType}_${cleanDevice}_${ymd}_${code}_${simpleHashCode(name)}`;
 }
 
 async function writeDailySummaryItemsBatch(entry, items) {
@@ -1558,7 +1568,7 @@ async function writeDailySummaryItemsBatch(entry, items) {
     const chunk = items.slice(i, i + 450);
     const batch = writeBatch(db);
     for (const item of chunk) {
-      const itemDate = new Date(item.date || entry.recordDate || Date.now());
+      const itemDate = parseLocalDate(item.date || entry.recordDate || new Date());
       const itemId = buildDailySummaryItemId(entry.systemType, entry.deviceName, entry.recordDate, item);
       batch.set(doc(db, 'daily_summary', itemId), {
         category: item.category || 'General',
@@ -1594,11 +1604,25 @@ export async function saveSalesEntry(entry) {
 /**
  * Deduplicate items against Firestore (`sales_entries` + `daily_summary`) BEFORE recording.
  * Avoids inserting duplicate items on repeated 50-minute API sync polls.
+ * Accepts an optional storage adapter for isolated testing.
  */
-export async function saveSalesEntryWithDeduplication(entry) {
-  if (!db) throw new Error('Firestore unavailable');
+export async function saveSalesEntryWithDeduplication(entry, storage = null) {
+  const store = storage || {
+    findEntry: (date, sys, dev) => findExistingSalesEntry(date, sys, dev),
+    getDailySummaryItem: async (itemId) => {
+      const snap = await getDoc(doc(db, 'daily_summary', itemId)).catch(() => null);
+      return snap && snap.exists() ? snap.data() : null;
+    },
+    saveSummaryOnly: async (payload) => saveSalesEntry(payload),
+    writeReconciled: async (finalPayload, itemsToWriteSummary) => {
+      await setDoc(doc(db, 'sales_entries', finalPayload.id), finalPayload);
+      await writeDailySummaryItemsBatch(finalPayload, itemsToWriteSummary);
+    }
+  };
+
+  if (!storage && !db) throw new Error('Firestore unavailable');
   const docId = entry.id || generateSalesId(entry.recordDate, entry.systemType, entry.deviceName);
-  const existing = await findExistingSalesEntry(entry.recordDate, entry.systemType, entry.deviceName);
+  const existing = await store.findEntry(entry.recordDate, entry.systemType, entry.deviceName);
   const incomingItems = Array.isArray(entry.items) ? entry.items : [];
 
   // Summary-only API payload (no line-item breakdown)
@@ -1618,7 +1642,7 @@ export async function saveSalesEntryWithDeduplication(entry) {
         };
       }
     }
-    await saveSalesEntry({ ...entry, id: docId });
+    await store.saveSummaryOnly({ ...entry, id: docId });
     return {
       status: existing ? 'UPDATED' : 'CREATED',
       addedCount: existing ? 0 : 1,
@@ -1663,10 +1687,10 @@ export async function saveSalesEntryWithDeduplication(entry) {
   const dailySummaryById = new Map();
   for (let i = 0; i < missingIds.length; i += 25) {
     const slice = missingIds.slice(i, i + 25);
-    const snaps = await Promise.all(slice.map(id => getDoc(doc(db, 'daily_summary', id)).catch(() => null)));
-    snaps.forEach((snap, idx) => {
-      if (snap && snap.exists()) {
-        dailySummaryById.set(slice[idx], snap.data());
+    const docs = await Promise.all(slice.map(id => store.getDailySummaryItem(id).catch(() => null)));
+    docs.forEach((docData, idx) => {
+      if (docData) {
+        dailySummaryById.set(slice[idx], docData);
       }
     });
   }
@@ -1725,8 +1749,7 @@ export async function saveSalesEntryWithDeduplication(entry) {
     items: mergedItems
   };
 
-  await setDoc(doc(db, 'sales_entries', docId), finalPayload);
-  await writeDailySummaryItemsBatch(finalPayload, itemsToWriteSummary);
+  await store.writeReconciled(finalPayload, itemsToWriteSummary);
 
   return {
     status: existing ? 'UPDATED' : 'CREATED',

@@ -1,38 +1,17 @@
 import {
   findExistingSalesEntry,
   generateSalesId,
+  parseLocalDate,
   savePosApiConfig,
   saveSalesEntryWithDeduplication,
   splitFoodVsBeverageTotals
 } from './firebaseClient.js';
 import { checkIsLate, parseCsvText } from './fileParserClient.js';
 
+export { parseLocalDate };
 export const POS_API_SYNC_INTERVAL_MS = 50 * 60 * 1000; // 50 minutes
 
 let isScheduledSyncRunning = false;
-
-/**
- * Parses YYYY-MM-DD strings at local noon to prevent UTC timezone day-shift bugs.
- */
-export function parseLocalDate(dateInput = new Date()) {
-  if (dateInput instanceof Date && !isNaN(dateInput.getTime())) {
-    return new Date(dateInput);
-  }
-  const s = String(dateInput || '').trim();
-  const ymdMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (ymdMatch) {
-    return new Date(
-      parseInt(ymdMatch[1], 10),
-      parseInt(ymdMatch[2], 10) - 1,
-      parseInt(ymdMatch[3], 10),
-      12,
-      0,
-      0
-    );
-  }
-  const d = new Date(dateInput || Date.now());
-  return isNaN(d.getTime()) ? new Date() : d;
-}
 
 export function getLocalDateKey(dateInput = new Date()) {
   const d = parseLocalDate(dateInput);
@@ -258,11 +237,15 @@ export function normalizeApiResponse(payload, rawText, { systemType = 'CENET', t
 
 /**
  * Fetches sales from an external POS website endpoint for `targetDate` and persists with DB deduplication.
+ * Accepts an optional `storage` adapter for isolated testing.
  */
 export async function fetchAndSyncPosApi(
   config,
-  { targetDate = new Date(), cashierOverride = null } = {}
+  { targetDate = new Date(), cashierOverride = null, storage = null } = {}
 ) {
+  const persistConfig = storage?.saveConfig || savePosApiConfig;
+  const dedupSave = storage?.saveEntryWithDedup || ((entry) => saveSalesEntryWithDeduplication(entry, storage));
+
   const systemType = config.systemType || 'CENET';
   const deviceName = config.deviceName || 'POS Channel';
   const dateObj = parseLocalDate(targetDate);
@@ -318,7 +301,7 @@ export async function fetchAndSyncPosApi(
     const parsed = normalizeApiResponse(payload, rawText, { systemType, targetDate: dateObj });
 
     if (parsed.items.length === 0 && parsed.totalSales === 0) {
-      await savePosApiConfig({
+      await persistConfig({
         ...config,
         lastAttemptAt: nowIso,
         lastSuccessAt: nowIso,
@@ -364,14 +347,14 @@ export async function fetchAndSyncPosApi(
       items: parsed.items
     };
 
-    const dedupResult = await saveSalesEntryWithDeduplication(entry);
+    const dedupResult = await dedupSave(entry);
 
     const statusMsg =
       dedupResult.status === 'SKIPPED_DUPLICATE'
         ? `Checked ${dateKey}: All ${dedupResult.skippedCount} item(s) already in database (0 duplicates added)`
         : `Synced ${dateKey}: +${dedupResult.addedCount} new, ${dedupResult.updatedCount} updated, ${dedupResult.skippedCount} duplicate(s) skipped`;
 
-    await savePosApiConfig({
+    await persistConfig({
       ...config,
       lastAttemptAt: nowIso,
       lastSuccessAt: nowIso,
@@ -402,7 +385,7 @@ export async function fetchAndSyncPosApi(
         : err.message;
 
     try {
-      await savePosApiConfig({
+      await persistConfig({
         ...config,
         lastAttemptAt: nowIso,
         lastStatus: 'ERROR',
@@ -420,24 +403,29 @@ export async function fetchAndSyncPosApi(
  * Runs 50-minute scheduled API sync across all enabled POS API configurations.
  * Automatically updates the date parameter to today's date (and backfills yesterday if missing).
  */
-export async function runScheduledPosApiSyncAll(configs = [], { force = false } = {}) {
+export async function runScheduledPosApiSyncAll(
+  configs = [],
+  { force = false, now = new Date(), storage = null } = {}
+) {
   if (isScheduledSyncRunning || !Array.isArray(configs) || configs.length === 0) {
     return [];
   }
+
+  const findEntry = storage?.findEntry || findExistingSalesEntry;
 
   isScheduledSyncRunning = true;
   const results = [];
 
   try {
-    const now = new Date();
-    const todayKey = getLocalDateKey(now);
-    const yesterday = getYesterdayDate(now);
+    const today = parseLocalDate(now);
+    const todayKey = getLocalDateKey(today);
+    const yesterday = getYesterdayDate(today);
 
     for (const cfg of configs) {
       if (!cfg || !cfg.enabled || !cfg.endpointUrl) continue;
 
       const lastAttemptMs = cfg.lastAttemptAt ? new Date(cfg.lastAttemptAt).getTime() : 0;
-      const elapsedMs = Date.now() - lastAttemptMs;
+      const elapsedMs = today.getTime() - lastAttemptMs;
       const isNewDay = cfg.lastSyncedDate !== todayKey;
       const isDue = force || !lastAttemptMs || elapsedMs >= POS_API_SYNC_INTERVAL_MS || isNewDay;
 
@@ -445,13 +433,13 @@ export async function runScheduledPosApiSyncAll(configs = [], { force = false } 
 
       // 1. Check & backfill yesterday's date if no entry exists in Firestore yet
       try {
-        const existingYesterday = await findExistingSalesEntry(
+        const existingYesterday = await findEntry(
           yesterday,
           cfg.systemType || 'CENET',
           cfg.deviceName || 'POS Channel'
         );
         if (!existingYesterday) {
-          await fetchAndSyncPosApi(cfg, { targetDate: yesterday });
+          await fetchAndSyncPosApi(cfg, { targetDate: yesterday, storage });
         }
       } catch (_) {
         // Error recorded on config by fetchAndSyncPosApi; proceed to check today
@@ -459,7 +447,7 @@ export async function runScheduledPosApiSyncAll(configs = [], { force = false } 
 
       // 2. Sync today's date with dynamic date parameter
       try {
-        const res = await fetchAndSyncPosApi(cfg, { targetDate: now });
+        const res = await fetchAndSyncPosApi(cfg, { targetDate: today, storage });
         results.push({ configId: cfg.id, ok: true, ...res });
       } catch (err) {
         results.push({ configId: cfg.id, ok: false, error: err.message });
